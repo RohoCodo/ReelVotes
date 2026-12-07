@@ -51,6 +51,7 @@ const EMAIL_OPTIONAL_EVENT_IDS = new Set([]);
 const PRIVILEGED_ADMIN_EMAIL = "rt332@cornell.edu";
 const TRANSITION_SWEEP_EMAIL = "rohan@reelvotes.com";
 const CAMPAIGN_EDITOR_EMAIL = "rohan@reelvotes.com";
+const POST_VOTE_EXPERIMENT_TEST_ID = "post_vote_invite_v1";
 const ADMIN_EMAILS = new Set([
   "rt332@cornell.edu",
   "rohan@reelvotes.com",
@@ -66,10 +67,19 @@ const ADMIN_EMAIL_THEATER_KEY_MAP = new Map([
   ["programming@thenewparkway.com", "PFR|The New Parkway Theater|Oakland, CA"],
   ["nikki@thenewparkwaytheater.com", "PFR|The New Parkway Theater|Oakland, CA"],
 ]);
+// Some theaters are hard to resolve from just name + city. These hints provide
+// an address query seed, but ZIP is still fetched live from geocoding APIs.
+const REELSUCCESS_THEATER_ADDRESS_HINTS = new Map([
+  ["PFR|The New Parkway Theater|Oakland, CA", "474 24th St, Oakland, CA"],
+]);
+const REELSUCCESS_THEATER_ZIP_FALLBACKS = new Map([
+  ["PFR|The New Parkway Theater|Oakland, CA", "94612"],
+]);
 const REELSUCCESS_DATA_DIR = path.join(__dirname, "reelsuccess-data");
 const REELSUCCESS_CALL_OPTIONS = {
   memory: "1GiB",
   timeoutSeconds: 120,
+  cors: true,
 };
 let reelSuccessCache = {
   theaterIndex: null,
@@ -108,6 +118,9 @@ const CAMPAIGN_REPLACEMENT_POLICY = Object.freeze({
 const STRIPE_SECRET_KEY = defineSecret("STRIPE_SECRET_KEY");
 const STRIPE_WEBHOOK_SECRET = defineSecret("STRIPE_WEBHOOK_SECRET");
 const STRIPE_PUBLISHABLE_KEY = defineString("STRIPE_PUBLISHABLE_KEY", {default: ""});
+const CENSUS_API_KEY = defineString("CENSUS_API_KEY", {default: "DEMO_KEY"});
+const GEMINI_CITY_AFFINITY_API_KEY = defineSecret("GEMINI_CITY_AFFINITY_API_KEY");
+const GEMINI_CITY_AFFINITY_MODEL = defineString("GEMINI_CITY_AFFINITY_MODEL", {default: "gemini-2.5-flash-lite"});
 const RESERVATION_CURRENCY = "usd";
 const MIN_CHARGEABLE_CENTS = 50; // Stripe minimum charge
 const DEFAULT_MIN_PLEDGE_CENTS = 1500; // $15 default pledge floor
@@ -115,6 +128,26 @@ const MAX_PLEDGE_CENTS = 100000; // $1,000 sanity cap per pledge
 const DEFAULT_LICENSING_FEE_CENTS = 30000; // $300 assumed licensing fee target
 const CAMPAIGN_DEFAULT_BACKING_THRESHOLD = 20;
 const CAMPAIGN_INTEREST_MULTIPLIER = 3;
+const CITY_AFFINITY_SCHEMA_VERSION = "v1";
+const CITY_AFFINITY_COLLECTION = "reelsuccess_city_affinity";
+
+const CITY_AFFINITY_RESPONSE_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    hometownAffinity: {type: "NUMBER"},
+    castRepresentationAffinity: {type: "NUMBER"},
+    thematicAffinity: {type: "NUMBER"},
+    overallCityAffinity: {type: "NUMBER"},
+    rationale: {type: "STRING"},
+  },
+  required: [
+    "hometownAffinity",
+    "castRepresentationAffinity",
+    "thematicAffinity",
+    "overallCityAffinity",
+    "rationale",
+  ],
+};
 
 function readJsonFileSafe(filePath) {
   if (!fs.existsSync(filePath)) {
@@ -191,6 +224,92 @@ function normalizeAlphaNumeric(value) {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "");
+}
+
+const GENERIC_THEATER_SEARCH_TERMS = new Set([
+  "the",
+  "theater",
+  "theatre",
+  "cinema",
+  "cinemas",
+  "movie",
+  "movies",
+]);
+
+function buildTheaterSearchTerms(query) {
+  return normalizeSearchQuery(query)
+    .split(" ")
+    .map((term) => term.trim())
+    .filter((term) => term.length > 0)
+    .filter((term) => !GENERIC_THEATER_SEARCH_TERMS.has(term));
+}
+
+function scoreTheaterQueryMatch(theater, rawQuery = "") {
+  const query = normalizeSearchQuery(rawQuery);
+  if (!query) return 1;
+
+  const theaterName = String(theater?.theater_name || "");
+  const theaterCity = String(theater?.city || "");
+  const theaterState = String(theater?.state_abbr || "");
+  const theaterCityState = String(theater?.theater_city_state || "");
+  const theaterCode = String(theater?.theater_code || "");
+  const theaterKey = String(theater?.theater_key || "");
+
+  const haystackParts = [theaterName, theaterCityState, theaterCode, theaterCity, theaterState, theaterKey];
+  const haystack = normalizeSearchQuery(haystackParts.join(" "));
+  const compactHaystack = normalizeAlphaNumeric(haystackParts.join(" "));
+  const compactQuery = normalizeAlphaNumeric(query);
+  const terms = buildTheaterSearchTerms(query);
+
+  let score = 0;
+
+  const compactName = normalizeAlphaNumeric(theaterName);
+  if (compactQuery && compactName === compactQuery) score += 240;
+  if (query && normalizeSearchQuery(theaterName).includes(query)) score += 180;
+  if (compactQuery && compactHaystack.includes(compactQuery)) score += 120;
+
+  terms.forEach((term) => {
+    const compactTerm = normalizeAlphaNumeric(term);
+    if (!compactTerm) return;
+    if (haystack.includes(term)) score += 45;
+    if (compactHaystack.includes(compactTerm)) score += 25;
+  });
+
+  const allTermsMatch = terms.length > 0 && terms.every((term) => {
+    const compactTerm = normalizeAlphaNumeric(term);
+    return compactTerm && (haystack.includes(term) || compactHaystack.includes(compactTerm));
+  });
+  if (allTermsMatch) score += 90;
+
+  return score;
+}
+
+function findBestTheaterMatch({theaterIndex = [], theaterName = "", city = "", state = "", cityState = ""} = {}) {
+  const queryCore = normalizeSearchQuery([theaterName, cityState].filter(Boolean).join(" "));
+  const fallbackQuery = normalizeSearchQuery([theaterName, city, state].filter(Boolean).join(" "));
+  const query = queryCore || fallbackQuery;
+  if (!query) return null;
+
+  let best = null;
+  let bestScore = 0;
+
+  theaterIndex.forEach((row) => {
+    let score = scoreTheaterQueryMatch(row, query);
+
+    if (city && normalizeSearchQuery(String(row.city || "")).includes(normalizeSearchQuery(city))) {
+      score += 30;
+    }
+    if (state && normalizeSearchQuery(String(row.state_abbr || "")).includes(normalizeSearchQuery(state))) {
+      score += 20;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = row;
+    }
+  });
+
+  return bestScore >= 90 ? best : null;
 }
 
 function tokenizeMeaningfulText(value) {
@@ -553,6 +672,141 @@ function assertPrivilegedAdminEmail(email, actionName = "this action") {
   return normalizedEmail;
 }
 
+function sanitizeAbVariant(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  if (normalized === "control_a" || normalized === "variant_b") {
+    return normalized;
+  }
+  throw new HttpsError("invalid-argument", "variant must be control_a or variant_b.");
+}
+
+function sanitizeAbEventName(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  if (["impression", "invite_click", "dismiss"].includes(normalized)) {
+    return normalized;
+  }
+  throw new HttpsError("invalid-argument", "eventName is invalid for this experiment.");
+}
+
+function toTimestampMs(value) {
+  if (!value) return 0;
+  if (typeof value.toMillis === "function") {
+    const ms = value.toMillis();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof value.toDate === "function") {
+    const dateValue = value.toDate();
+    return dateValue instanceof Date ? dateValue.getTime() : 0;
+  }
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.getTime() : 0;
+  }
+  return 0;
+}
+
+function safeRatio(numerator, denominator) {
+  const n = Number(numerator || 0);
+  const d = Number(denominator || 0);
+  if (!Number.isFinite(n) || !Number.isFinite(d) || d <= 0) return 0;
+  return Number((n / d).toFixed(4));
+}
+
+exports.logPostVoteExperimentEvent = onCall(async (request) => {
+  const variant = sanitizeAbVariant(request.data?.variant);
+  const eventName = sanitizeAbEventName(request.data?.eventName);
+  const campaignId = sanitizeTextField(request.data?.campaignId, {required: true, maxLength: 120});
+  const tokenEmail = normalizeEmail(request.auth?.token?.email || "");
+  const userAgent = String(request.rawRequest?.headers?.["user-agent"] || "").slice(0, 500);
+
+  await db.collection("ab_test_events").add({
+    test_id: POST_VOTE_EXPERIMENT_TEST_ID,
+    variant,
+    event_name: eventName,
+    campaign_id: campaignId,
+    uid: String(request.auth?.uid || "").trim() || null,
+    email: tokenEmail || null,
+    user_agent: userAgent || null,
+    created_at: admin.firestore.FieldValue.serverTimestamp(),
+  });
+
+  return {ok: true};
+});
+
+exports.getPostVoteExperimentMetrics = onCall(async (request) => {
+  const authEmail = normalizeEmail(request.auth?.token?.email || request.data?.adminEmail || "");
+  assertAdminEmail(authEmail);
+
+  const sinceDaysRaw = Number(request.data?.sinceDays || 30);
+  const sinceDays = Number.isFinite(sinceDaysRaw) && sinceDaysRaw > 0
+    ? Math.min(Math.floor(sinceDaysRaw), 3650)
+    : 30;
+  const cutoffMs = Date.now() - sinceDays * 24 * 60 * 60 * 1000;
+
+  const eventsSnap = await db.collection("ab_test_events")
+    .where("test_id", "==", POST_VOTE_EXPERIMENT_TEST_ID)
+    .get();
+
+  const bucket = {
+    control_a: {impression: 0, invite_click: 0, dismiss: 0},
+    variant_b: {impression: 0, invite_click: 0, dismiss: 0},
+  };
+  let scanned = 0;
+
+  eventsSnap.docs.forEach((docSnap) => {
+    const row = docSnap.data() || {};
+    const createdAtMs = toTimestampMs(row.created_at);
+    if (createdAtMs && createdAtMs < cutoffMs) return;
+
+    const variant = String(row.variant || "").trim().toLowerCase();
+    const eventName = String(row.event_name || "").trim().toLowerCase();
+    if (!bucket[variant]) return;
+    if (!Object.prototype.hasOwnProperty.call(bucket[variant], eventName)) return;
+
+    bucket[variant][eventName] += 1;
+    scanned += 1;
+  });
+
+  const control = bucket.control_a;
+  const variant = bucket.variant_b;
+
+  const summary = {
+    testId: POST_VOTE_EXPERIMENT_TEST_ID,
+    sinceDays,
+    scannedEvents: scanned,
+    totals: {
+      impressions: control.impression + variant.impression,
+      inviteClicks: control.invite_click + variant.invite_click,
+      dismisses: control.dismiss + variant.dismiss,
+    },
+    variants: {
+      control_a: {
+        ...control,
+        inviteClickRate: safeRatio(control.invite_click, control.impression),
+        dismissRate: safeRatio(control.dismiss, control.impression),
+      },
+      variant_b: {
+        ...variant,
+        inviteClickRate: safeRatio(variant.invite_click, variant.impression),
+        dismissRate: safeRatio(variant.dismiss, variant.impression),
+      },
+    },
+    lift: {
+      inviteClickRateDelta: Number((
+        safeRatio(variant.invite_click, variant.impression) -
+        safeRatio(control.invite_click, control.impression)
+      ).toFixed(4)),
+      inviteClickRateDeltaPct: Number((
+        safeRatio(
+          safeRatio(variant.invite_click, variant.impression) - safeRatio(control.invite_click, control.impression),
+          Math.max(safeRatio(control.invite_click, control.impression), 0.0001),
+        ) * 100
+      ).toFixed(2)),
+    },
+  };
+
+  return {ok: true, summary};
+});
+
 async function hasReelSuccessAccess(email) {
   const normalizedEmail = normalizeEmail(email);
   if (!normalizedEmail) {
@@ -688,6 +942,172 @@ function normalizeMovieTitleCompact(movieTitle) {
   return normalizeMovieTitle(movieTitle)
     .replace(/[^a-z0-9]+/g, "")
     .trim();
+}
+
+function normalizeCityStateCacheKey(city, state) {
+  const cleanCity = String(city || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+  const cleanState = String(state || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+  return [cleanCity, cleanState].filter(Boolean).join(", ");
+}
+
+function clamp01Number(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  if (n <= 0) return 0;
+  if (n >= 1) return 1;
+  return n;
+}
+
+function parseAffinityRationale(value) {
+  return String(value || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, 320);
+}
+
+function normalizeAffinityPayload(raw = {}) {
+  const normalized = {
+    hometownAffinity: clamp01Number(raw.hometownAffinity),
+    castRepresentationAffinity: clamp01Number(raw.castRepresentationAffinity),
+    thematicAffinity: clamp01Number(raw.thematicAffinity),
+    overallCityAffinity: clamp01Number(raw.overallCityAffinity),
+    rationale: parseAffinityRationale(raw.rationale),
+  };
+
+  if (!normalized.rationale) {
+    normalized.rationale = "Deterministic fallback: insufficient structured local evidence for a stronger city-affinity claim.";
+  }
+
+  return normalized;
+}
+
+function buildDeterministicCityAffinityFallback({movie = {}, city = "", state = "", theaterName = "", venueType = ""} = {}) {
+  const overview = String(movie.overview || "").toLowerCase();
+  const genres = Array.isArray(movie.genres) ? movie.genres.map((v) => String(v || "").toLowerCase()) : [];
+  const keywords = Array.isArray(movie.keywords) ? movie.keywords.map((v) => String(v || "").toLowerCase()) : [];
+  const directorNames = Array.isArray(movie.directors) ? movie.directors.map((v) => String(v || "").toLowerCase()) : [];
+  const castNames = Array.isArray(movie.cast) ? movie.cast.map((v) => String(v || "").toLowerCase()) : [];
+  const cityTokens = [String(city || "").toLowerCase(), String(state || "").toLowerCase(), String(theaterName || "").toLowerCase()].filter(Boolean);
+
+  const combinedTags = [...genres, ...keywords, overview].filter(Boolean).join(" | ");
+  const hasLocalMention = cityTokens.some((token) => token && combinedTags.includes(token));
+  const hasActivistTheme = /(anti capitalist|anticapitalist|labor|working class|union|activism|social justice|resistance|movement|community|identity|diaspora|cult|repertory|arthouse|art house)/.test(combinedTags);
+  const hasStrongPeopleSignals = directorNames.length > 0 || castNames.length >= 5;
+  const venueBoost = /community|repertory|independent/.test(String(venueType || "").toLowerCase()) ? 0.1 : 0;
+
+  const hometownAffinity = hasLocalMention ? 0.65 : 0.15;
+  const castRepresentationAffinity = hasStrongPeopleSignals ? 0.5 : 0.25;
+  const thematicAffinity = hasActivistTheme ? 0.7 : 0.2;
+  const overallCityAffinity = clamp01Number(
+    (hometownAffinity * 0.42) +
+    (castRepresentationAffinity * 0.33) +
+    (thematicAffinity * 0.25) +
+    venueBoost,
+  );
+
+  return normalizeAffinityPayload({
+    hometownAffinity,
+    castRepresentationAffinity,
+    thematicAffinity,
+    overallCityAffinity,
+    rationale: "Deterministic fallback derived from metadata tags, synopsis keywords, and venue profile alignment.",
+  });
+}
+
+function buildCityAffinityPrompt({movie = {}, city = "", state = "", theaterName = "", venueType = ""} = {}) {
+  const movieTitle = String(movie.title || "").trim();
+  const releaseYear = String(movie.releaseYear || "").trim();
+  const overview = String(movie.overview || "").trim();
+  const genres = Array.isArray(movie.genres) ? movie.genres.slice(0, 12) : [];
+  const keywords = Array.isArray(movie.keywords) ? movie.keywords.slice(0, 24) : [];
+  const directors = Array.isArray(movie.directors) ? movie.directors.slice(0, 5) : [];
+  const cast = Array.isArray(movie.cast) ? movie.cast.slice(0, 10) : [];
+  const originalLanguage = String(movie.originalLanguage || "").trim();
+  const productionCountries = Array.isArray(movie.productionCountries) ? movie.productionCountries.slice(0, 8) : [];
+
+  return [
+    "You are scoring movie-to-city cultural affinity for theatrical programming.",
+    "Return strict JSON only that follows the provided schema.",
+    "Use bounded scores from 0.0 to 1.0.",
+    "Scoring dimensions:",
+    "- hometownAffinity: director/writer/production roots tied to city/metro/sub-region.",
+    "- castRepresentationAffinity: cast/creative representation fit for local audience and venue profile.",
+    "- thematicAffinity: themes like anti-capitalism, labor/class critique, activism, cultural identity, cult/repertory appeal.",
+    "- overallCityAffinity: composite local affinity score.",
+    "Movie metadata:",
+    JSON.stringify({
+      title: movieTitle,
+      releaseYear,
+      overview,
+      genres,
+      keywords,
+      directors,
+      cast,
+      originalLanguage,
+      productionCountries,
+    }),
+    "Target context:",
+    JSON.stringify({
+      city,
+      state,
+      theaterName,
+      venueType,
+    }),
+    "Keep rationale concise (1-2 short sentences).",
+  ].join("\n");
+}
+
+async function callGeminiCityAffinity({apiKey, model, prompt}) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      contents: [
+        {
+          role: "user",
+          parts: [{text: prompt}],
+        },
+      ],
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: CITY_AFFINITY_RESPONSE_SCHEMA,
+        temperature: 0.2,
+        maxOutputTokens: 600,
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    const bodyText = await response.text().catch(() => "");
+    const preview = String(bodyText || "").slice(0, 240).replace(/\s+/g, " ").trim();
+    throw new Error(`Gemini city-affinity request failed (${response.status})${preview ? `: ${preview}` : "."}`);
+  }
+
+  const payload = await response.json();
+  const candidate = Array.isArray(payload?.candidates) ? payload.candidates[0] : null;
+  const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+  const textPart = parts.find((part) => typeof part?.text === "string") || null;
+  if (!textPart || !String(textPart.text || "").trim()) {
+    throw new Error("Gemini city-affinity response did not contain JSON text output.");
+  }
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(String(textPart.text));
+  } catch {
+    throw new Error("Gemini city-affinity JSON parse failed.");
+  }
+
+  return normalizeAffinityPayload(parsed || {});
 }
 
 const EVENT_ALLOWED_MOVIES = new Map([
@@ -4813,6 +5233,118 @@ exports.publicListCampaigns = onCall(async (request) => {
   };
 });
 
+function normalizeMarketCity(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .split(",")[0]
+    .trim();
+}
+
+function deriveTheaterNameFromKey(theaterKey) {
+  const key = String(theaterKey || "").trim();
+  if (!key) return "";
+  const parts = key.split("|").map((part) => String(part || "").trim()).filter(Boolean);
+  if (parts.length >= 2) return parts[1];
+  return "";
+}
+
+exports.claimCampaignToHost = onCall(async (request) => {
+  const uid = request.auth?.uid || "";
+  const token = request.auth?.token || {};
+  const email = normalizeEmail(token.email || "");
+  if (!uid) {
+    throw new HttpsError("unauthenticated", "Sign in is required to claim hosting.");
+  }
+
+  const role = normalizeAccessRole(token.role);
+  const isAdmin = token.admin === true || role === "super_admin" || ADMIN_EMAILS.has(email);
+  const isTheaterUser = role === "theater_user" || role === "theater";
+  if (!isAdmin && !isTheaterUser) {
+    throw new HttpsError("permission-denied", "Only theater users can claim hosting.");
+  }
+
+  const campaignId = sanitizeTextField(request.data?.campaignId, {required: true, maxLength: 120});
+  const requestedTheaterName = sanitizeTextField(request.data?.theaterName, {required: false, maxLength: 200});
+  const requestedMarket = sanitizeTextField(request.data?.market, {required: false, maxLength: 160});
+  const theaterKey = sanitizeTextField(token.theaterKey || token.theater_key || request.data?.theaterKey, {
+    required: false,
+    maxLength: 240,
+  });
+
+  const theaterName = requestedTheaterName || deriveTheaterNameFromKey(theaterKey);
+  if (!theaterName) {
+    throw new HttpsError("failed-precondition", "No theater is associated with this account yet.");
+  }
+
+  const campaignRef = db.collection("campaigns").doc(campaignId);
+  const result = await db.runTransaction(async (tx) => {
+    const campaignSnap = await tx.get(campaignRef);
+    if (!campaignSnap.exists) {
+      throw new HttpsError("not-found", "Campaign not found.");
+    }
+
+    const campaign = campaignSnap.data() || {};
+    const campaignStatus = String(campaign.status || "active").trim().toLowerCase();
+    if (["completed", "archived", "cancelled", "expired"].includes(campaignStatus)) {
+      throw new HttpsError("failed-precondition", "This campaign can no longer be claimed.");
+    }
+
+    const campaignMarket = sanitizeTextField(campaign.market, {required: false, maxLength: 160});
+    const claimCity = normalizeMarketCity(requestedMarket);
+    const campaignCity = normalizeMarketCity(campaignMarket);
+    if (claimCity && campaignCity && claimCity !== campaignCity) {
+      throw new HttpsError("failed-precondition", "Campaign is outside your theater city.");
+    }
+
+    const preferredTheaters = Array.isArray(campaign.preferredTheaters)
+      ? campaign.preferredTheaters.map((value) => String(value || "").trim()).filter(Boolean)
+      : [];
+    const alreadyPreferred = preferredTheaters.some((name) =>
+      normalizeSearchQuery(name) === normalizeSearchQuery(theaterName),
+    );
+
+    const hostClaims = campaign.hostClaims && typeof campaign.hostClaims === "object"
+      ? campaign.hostClaims
+      : {};
+    const hostClaimKey = theaterKey || normalizeCampaignKey(theaterName) || uid;
+    const hadHostClaim = Boolean(hostClaims[hostClaimKey]);
+
+    const nextPreferredTheaters = alreadyPreferred
+      ? preferredTheaters
+      : [theaterName, ...preferredTheaters].slice(0, 10);
+
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    tx.set(campaignRef, {
+      preferredTheaters: nextPreferredTheaters,
+      hostClaims: {
+        ...hostClaims,
+        [hostClaimKey]: {
+          theaterName,
+          theaterKey: theaterKey || null,
+          claimedByUid: uid,
+          claimedByEmail: email || null,
+          claimedAt: now,
+        },
+      },
+      updated_at: now,
+    }, {merge: true});
+
+    return {
+      alreadyClaimed: hadHostClaim || alreadyPreferred,
+      preferredTheaters: nextPreferredTheaters,
+    };
+  });
+
+  return {
+    ok: true,
+    campaignId,
+    theaterName,
+    theaterKey: theaterKey || null,
+    ...result,
+  };
+});
+
 // Stores a voter's screening date/time availability, collected right after a
 // movie vote. One doc per user per campaign at
 // campaigns/{campaignId}/availability/{uid}; resubmitting overwrites.
@@ -5731,18 +6263,22 @@ exports.submitTheaterPetition = onCall(async (request) => {
 
 exports.submitTheaterRegistration = onCall(async (request) => {
   const contactName = sanitizeTextField(request.data?.contactName, {required: true, maxLength: 120});
-  const contactRole = sanitizeTextField(request.data?.contactRole, {required: true, maxLength: 120});
+  const contactRole = sanitizeTextField(request.data?.contactRole, {required: false, maxLength: 120});
   const contactEmail = sanitizeEmail(request.data?.contactEmail);
   const contactPhone = sanitizeTextField(request.data?.contactPhone, {required: false, maxLength: 40});
 
   const theaterName = sanitizeTextField(request.data?.theaterName, {required: true, maxLength: 200});
-  const ticketingEmail = sanitizeEmail(request.data?.ticketingEmail);
-  const addressLine1 = sanitizeTextField(request.data?.addressLine1, {required: true, maxLength: 200});
+  const theaterPlaceId = sanitizeTextField(request.data?.theaterPlaceId || request.data?.placeId, {required: false, maxLength: 200});
+  const theaterKey = sanitizeTextField(request.data?.theaterKey, {required: false, maxLength: 240});
+  const theaterCityStateInput = sanitizeTextField(request.data?.theaterCityState, {required: false, maxLength: 160});
+  const ticketingEmailInput = sanitizeTextField(request.data?.ticketingEmail, {required: false, maxLength: 240});
+  const ticketingEmail = ticketingEmailInput ? sanitizeEmail(ticketingEmailInput) : "";
+  const addressLine1 = sanitizeTextField(request.data?.addressLine1, {required: false, maxLength: 200});
   const addressLine2 = sanitizeTextField(request.data?.addressLine2, {required: false, maxLength: 200});
-  const city = sanitizeTextField(request.data?.city, {required: true, maxLength: 120});
-  const state = sanitizeTextField(request.data?.state, {required: true, maxLength: 120});
-  const postalCode = sanitizeTextField(request.data?.postalCode, {required: true, maxLength: 24});
-  const country = sanitizeTextField(request.data?.country, {required: true, maxLength: 80});
+  const city = sanitizeTextField(request.data?.city, {required: false, maxLength: 120});
+  const state = sanitizeTextField(request.data?.state, {required: false, maxLength: 120});
+  const postalCode = sanitizeTextField(request.data?.postalCode, {required: false, maxLength: 24});
+  const country = sanitizeTextField(request.data?.country, {required: false, maxLength: 80}) || "USA";
 
   const websiteInput = sanitizeTextField(request.data?.website, {required: false, maxLength: 240});
   const website = websiteInput ? websiteInput.replace(/\/+$/g, "") : "";
@@ -5786,7 +6322,7 @@ exports.submitTheaterRegistration = onCall(async (request) => {
     }, {merge: true});
   });
 
-  const market = [city, state].filter(Boolean).join(", ");
+  const market = theaterCityStateInput || [city, state].filter(Boolean).join(", ") || "Unspecified market";
   const rawSlotRows = Array.isArray(request.data?.communityScreeningSlots)
     ? request.data.communityScreeningSlots.slice(0, 40)
     : [];
@@ -5823,10 +6359,6 @@ exports.submitTheaterRegistration = onCall(async (request) => {
     });
   });
 
-  if (communityScreeningSlots.length === 0) {
-    throw new HttpsError("invalid-argument", "At least one Community Screening Slot is required.");
-  }
-
   const rawStudioRows = Array.isArray(request.data?.licensingByStudio)
     ? request.data.licensingByStudio.slice(0, 30)
     : [];
@@ -5860,19 +6392,21 @@ exports.submitTheaterRegistration = onCall(async (request) => {
     source: "web",
     contact: {
       name: contactName,
-      role: contactRole,
+      role: contactRole || null,
       email: contactEmail,
       phone: contactPhone || null,
     },
     theater: {
       name: theaterName,
-      ticketingEmail,
+      placeId: theaterPlaceId || null,
+      theaterKey: theaterKey || null,
+      ticketingEmail: ticketingEmail || null,
       website: website || null,
-      addressLine1,
+      addressLine1: addressLine1 || null,
       addressLine2: addressLine2 || null,
-      city,
-      state,
-      postalCode,
+      city: city || null,
+      state: state || null,
+      postalCode: postalCode || null,
       country,
       market,
       numberOfScreens,
@@ -5891,6 +6425,100 @@ exports.submitTheaterRegistration = onCall(async (request) => {
     updated_at: admin.firestore.FieldValue.serverTimestamp(),
   });
 
+  const canonicalTheaterKey = theaterPlaceId
+    ? `place_${toTheaterId(theaterPlaceId)}`
+    : theaterKey
+      ? toTheaterId(theaterKey)
+      : toTheaterId(`${theaterName}|${market}`);
+
+  await db.collection("reelsuccess_theaters").doc(canonicalTheaterKey).set({
+    canonicalKey: canonicalTheaterKey,
+    placeId: theaterPlaceId || null,
+    theaterKey: theaterKey || null,
+    theaterName,
+    theaterCityState: market,
+    city: city || null,
+    state: state || null,
+    source: "partner-registration",
+    latestRegistrationId: docRef.id,
+    updated_at: admin.firestore.FieldValue.serverTimestamp(),
+    created_at: admin.firestore.FieldValue.serverTimestamp(),
+  }, {merge: true});
+
+  let provisionedAccess = false;
+  let mappedTheaterKey = "";
+  let mappedTheaterName = "";
+
+  const uid = request.auth?.uid || "";
+  const authEmail = normalizeEmail(request.auth?.token?.email);
+  if (uid && authEmail && authEmail === contactEmail) {
+    const {theaterIndex} = loadReelSuccessIndexData();
+    const matchedTheater = findBestTheaterMatch({
+      theaterIndex,
+      theaterName,
+      city,
+      state,
+      cityState: market,
+    }) || inferTheaterFromEmail(contactEmail, theaterIndex);
+
+    mappedTheaterKey = String(matchedTheater?.theater_key || "").trim();
+    mappedTheaterName = String(matchedTheater?.theater_name || theaterName).trim();
+    const theaterId = mappedTheaterKey
+      ? toTheaterId(mappedTheaterKey)
+      : toTheaterId(`custom|${theaterName}|${market}`);
+
+    const accessRef = db.collection("reelsuccess_access").doc("users").collection("allowed").doc(contactEmail);
+    const accessPayload = {
+      email: contactEmail,
+      enabled: true,
+      active: true,
+      role: "theater_user",
+      theater_id: theaterId,
+      theater_name: mappedTheaterName,
+      theater_city_state: market,
+      source: "self_registration",
+      updated_by: "self_registration",
+      updated_at: admin.firestore.FieldValue.serverTimestamp(),
+    };
+    if (mappedTheaterKey) {
+      accessPayload.theater_key = mappedTheaterKey;
+    }
+    await accessRef.set(accessPayload, {merge: true});
+
+    const theaterUsersPayload = {
+      email: contactEmail,
+      role: "theater_user",
+      active: true,
+      enabled: true,
+      theaterId,
+      theater_id: theaterId,
+      theaterName: mappedTheaterName,
+      theater_name: mappedTheaterName,
+      theaterCityState: market,
+      theater_city_state: market,
+      source: "self_registration",
+      updated_at: admin.firestore.FieldValue.serverTimestamp(),
+    };
+    if (mappedTheaterKey) {
+      theaterUsersPayload.theaterKey = mappedTheaterKey;
+      theaterUsersPayload.theater_key = mappedTheaterKey;
+    }
+    await db.collection("theaterUsers").doc(contactEmail).set(theaterUsersPayload, {merge: true});
+
+    const userRecord = await admin.auth().getUser(uid);
+    const nextClaims = buildReelSuccessClaims({
+      email: contactEmail,
+      accessData: {
+        role: "theater_user",
+        theater_id: theaterId,
+        theater_key: mappedTheaterKey,
+      },
+      existingClaims: userRecord.customClaims || {},
+    });
+    await admin.auth().setCustomUserClaims(uid, nextClaims);
+    provisionedAccess = true;
+  }
+
   logger.info("Theater registration submitted", {
     registrationId: docRef.id,
     theaterName,
@@ -5901,6 +6529,9 @@ exports.submitTheaterRegistration = onCall(async (request) => {
   return {
     ok: true,
     registrationId: docRef.id,
+    provisionedAccess,
+    theaterKey: mappedTheaterKey || null,
+    theaterName: mappedTheaterName || theaterName,
   };
 });
 
@@ -6227,20 +6858,15 @@ exports.reelSuccessListTheaters = onCall(REELSUCCESS_CALL_OPTIONS, async (reques
   const {theaterIndex, metadata} = loadReelSuccessIndexData();
 
   const query = normalizeSearchQuery(request.data?.query);
-  const limit = sanitizePositiveInt(request.data?.limit, 25, 100);
+  const limit = sanitizePositiveInt(request.data?.limit, 5000, 10000);
 
   let filtered = theaterIndex;
   if (query) {
-    filtered = theaterIndex.filter((row) => {
-      const haystack = [
-        row.theater_name,
-        row.theater_city_state,
-        row.theater_code,
-        row.city,
-        row.state_abbr,
-      ].join(" ").toLowerCase();
-      return haystack.includes(query);
-    });
+    filtered = theaterIndex
+      .map((row) => ({row, score: scoreTheaterQueryMatch(row, query)}))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map((entry) => entry.row);
   }
 
   return {
@@ -6256,21 +6882,15 @@ exports.publicListTheaters = onCall(async (request) => {
   const {theaterIndex, metadata} = loadReelSuccessIndexData();
 
   const query = normalizeSearchQuery(request.data?.query);
-  const limit = sanitizePositiveInt(request.data?.limit, 25, 200);
+  const limit = sanitizePositiveInt(request.data?.limit, 5000, 10000);
 
   let filtered = theaterIndex;
   if (query) {
-    filtered = theaterIndex.filter((row) => {
-      const haystack = [
-        row.theater_name,
-        row.theater_city_state,
-        row.theater_code,
-        row.city,
-        row.state_abbr,
-        row.theater_key,
-      ].join(" ").toLowerCase();
-      return haystack.includes(query);
-    });
+    filtered = theaterIndex
+      .map((row) => ({row, score: scoreTheaterQueryMatch(row, query)}))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map((entry) => entry.row);
   }
 
   return {
@@ -6281,6 +6901,819 @@ exports.publicListTheaters = onCall(async (request) => {
     theaters: filtered.slice(0, limit),
   };
 });
+
+exports.reelSuccessUpsertCanonicalTheater = onCall(REELSUCCESS_CALL_OPTIONS, async (request) => {
+  const requester = await assertReelSuccessRequester(request);
+
+  const theaterName = sanitizeTextField(request.data?.theaterName || request.data?.theater_name, {
+    required: true,
+    maxLength: 200,
+  });
+  const theaterCityState = sanitizeTextField(request.data?.theaterCityState || request.data?.theater_city_state, {
+    required: false,
+    maxLength: 160,
+  });
+  const city = sanitizeTextField(request.data?.city, {required: false, maxLength: 120});
+  const state = sanitizeTextField(request.data?.state, {required: false, maxLength: 120});
+
+  const placeId = sanitizeTextField(request.data?.placeId || request.data?.place_id, {
+    required: false,
+    maxLength: 200,
+  });
+  const theaterKey = sanitizeTextField(request.data?.theaterKey || request.data?.theater_key, {
+    required: false,
+    maxLength: 240,
+  });
+
+  const cityState = theaterCityState || [city, state].filter(Boolean).join(", ");
+  const fallbackKey = toTheaterId(`${theaterName}|${cityState || "manual"}`);
+  const canonicalKey = placeId
+    ? `place_${toTheaterId(placeId)}`
+    : theaterKey
+      ? toTheaterId(theaterKey)
+      : fallbackKey;
+
+  const docRef = db.collection("reelsuccess_theaters").doc(canonicalKey);
+  await docRef.set({
+    canonicalKey,
+    placeId: placeId || null,
+    theaterKey: theaterKey || null,
+    theaterName,
+    theaterCityState: cityState || null,
+    city: city || null,
+    state: state || null,
+    source: "reelsuccess-switcher",
+    updatedBy: requester.email || requester.uid,
+    updated_at: admin.firestore.FieldValue.serverTimestamp(),
+    created_at: admin.firestore.FieldValue.serverTimestamp(),
+  }, {merge: true});
+
+  return {
+    ok: true,
+    canonicalKey,
+    placeId: placeId || null,
+  };
+});
+
+function extractZipFromText(value) {
+  const match = String(value || "").match(/\b(\d{5})(?:-\d{4})?\b/);
+  return match ? match[1] : null;
+}
+
+function parseCensusCount(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0;
+}
+
+function parseCensusApiArray(body) {
+  if (!Array.isArray(body) || body.length < 2 || !Array.isArray(body[0]) || !Array.isArray(body[1])) {
+    return null;
+  }
+  const headers = body[0];
+  const values = body[1];
+  return (code) => {
+    const index = headers.indexOf(code);
+    return index >= 0 ? parseCensusCount(values[index]) : 0;
+  };
+}
+
+const CENSUS_AGE_AND_ETHNICITY_VARS = [
+  "B01001_002E", "B01001_003E", "B01001_004E", "B01001_005E", "B01001_006E", "B01001_007E",
+  "B01001_008E", "B01001_009E", "B01001_010E", "B01001_011E", "B01001_012E", "B01001_013E",
+  "B01001_014E", "B01001_015E", "B01001_016E", "B01001_017E", "B01001_018E", "B01001_019E",
+  "B01001_020E", "B01001_021E", "B01001_022E", "B01001_023E", "B01001_024E", "B01001_025E",
+  "B01001_026E", "B01001_027E", "B01001_028E", "B01001_029E", "B01001_030E", "B01001_031E",
+  "B01001_032E", "B01001_033E", "B01001_034E", "B01001_035E", "B01001_036E", "B01001_037E",
+  "B01001_038E", "B01001_039E", "B01001_040E", "B01001_041E", "B01001_042E", "B01001_043E",
+  "B01001_044E", "B01001_045E", "B01001_046E", "B01001_047E", "B01001_048E", "B01001_049E",
+  "B03002_003E", "B03002_004E", "B03002_005E", "B03002_006E", "B03002_007E", "B03002_008E",
+  "B03002_009E", "B03002_012E",
+];
+
+const US_STATE_ABBR_TO_FIPS = {
+  AL: "01", AK: "02", AZ: "04", AR: "05", CA: "06", CO: "08", CT: "09", DE: "10", FL: "12", GA: "13",
+  HI: "15", ID: "16", IL: "17", IN: "18", IA: "19", KS: "20", KY: "21", LA: "22", ME: "23", MD: "24",
+  MA: "25", MI: "26", MN: "27", MS: "28", MO: "29", MT: "30", NE: "31", NV: "32", NH: "33", NJ: "34",
+  NM: "35", NY: "36", NC: "37", ND: "38", OH: "39", OK: "40", OR: "41", PA: "42", RI: "44", SC: "45",
+  SD: "46", TN: "47", TX: "48", UT: "49", VT: "50", VA: "51", WA: "53", WV: "54", WI: "55", WY: "56",
+  DC: "11",
+};
+
+function getCensusApiKeyOrDefault() {
+  let censusApiKey = "DEMO_KEY";
+  try {
+    censusApiKey = String(CENSUS_API_KEY.value() || "DEMO_KEY").trim() || "DEMO_KEY";
+  } catch {
+    censusApiKey = "DEMO_KEY";
+  }
+  return censusApiKey;
+}
+
+function normalizeCityForCensusMatch(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/\b(city|town|village|borough|township|municipality|cdp)\b/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function buildCensusBreakdown(get) {
+  const age0to17 = get("B01001_003E") + get("B01001_004E") + get("B01001_005E") + get("B01001_006E")
+    + get("B01001_027E") + get("B01001_028E") + get("B01001_029E") + get("B01001_030E");
+  const age18to34 = get("B01001_007E") + get("B01001_008E") + get("B01001_009E") + get("B01001_010E")
+    + get("B01001_011E") + get("B01001_012E") + get("B01001_031E") + get("B01001_032E")
+    + get("B01001_033E") + get("B01001_034E") + get("B01001_035E") + get("B01001_036E");
+  const age35to54 = get("B01001_013E") + get("B01001_014E") + get("B01001_015E") + get("B01001_016E")
+    + get("B01001_037E") + get("B01001_038E") + get("B01001_039E") + get("B01001_040E");
+  const age55plus = get("B01001_017E") + get("B01001_018E") + get("B01001_019E") + get("B01001_020E")
+    + get("B01001_021E") + get("B01001_022E") + get("B01001_023E") + get("B01001_024E") + get("B01001_025E")
+    + get("B01001_041E") + get("B01001_042E") + get("B01001_043E") + get("B01001_044E") + get("B01001_045E")
+    + get("B01001_046E") + get("B01001_047E") + get("B01001_048E") + get("B01001_049E");
+
+  const male = get("B01001_002E");
+  const female = get("B01001_026E");
+  const white = get("B03002_003E");
+  const black = get("B03002_004E");
+  const asian = get("B03002_006E");
+  const hispanic = get("B03002_012E");
+  const otherNonHispanic = get("B03002_005E") + get("B03002_007E") + get("B03002_008E") + get("B03002_009E");
+
+  return {
+    age: {
+      "0-17": age0to17,
+      "18-34": age18to34,
+      "35-54": age35to54,
+      "55+": age55plus,
+    },
+    ethnicity: {
+      "White (non-Hispanic)": white,
+      "Black (non-Hispanic)": black,
+      "Asian": asian,
+      "Hispanic": hispanic,
+      "Other (non-Hispanic)": otherNonHispanic,
+    },
+    gender: {
+      "Male": male,
+      "Female": female,
+    },
+  };
+}
+
+async function fetchCensusGettersByZip(zipCode) {
+  const endpoint = "https://api.census.gov/data/2022/acs/acs5";
+  const censusApiKey = getCensusApiKeyOrDefault();
+
+  const query = ["NAME", ...CENSUS_AGE_AND_ETHNICITY_VARS].join(",");
+  const url = `${endpoint}?get=${encodeURIComponent(query)}&for=zip%20code%20tabulation%20area:${zipCode}&key=${encodeURIComponent(censusApiKey)}`;
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Census API request failed (${response.status}).`);
+  }
+
+  const rawBody = await response.text();
+  let body = null;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    throw new Error("Census API returned a non-JSON response.");
+  }
+
+  const getter = parseCensusApiArray(body);
+  if (getter) {
+    return {get: getter, source: "census-api"};
+  }
+
+  const message = typeof body?.error === "string"
+    ? body.error
+    : "Census API returned an unexpected response shape.";
+  throw new Error(message);
+}
+
+async function fetchCensusGettersByCity(city, stateAbbr) {
+  const normalizedState = String(stateAbbr || "").trim().toUpperCase();
+  const stateFips = US_STATE_ABBR_TO_FIPS[normalizedState];
+  if (!stateFips) {
+    throw new Error(`Unsupported or missing state abbreviation: ${stateAbbr || "unknown"}`);
+  }
+
+  const endpoint = "https://api.census.gov/data/2022/acs/acs5";
+  const censusApiKey = getCensusApiKeyOrDefault();
+  const query = ["NAME", ...CENSUS_AGE_AND_ETHNICITY_VARS].join(",");
+  const url = `${endpoint}?get=${encodeURIComponent(query)}&for=place:*&in=state:${stateFips}&key=${encodeURIComponent(censusApiKey)}`;
+  const response = await fetch(url);
+  if (!response.ok) {
+    const bodyText = await response.text().catch(() => "");
+    const preview = String(bodyText || "").slice(0, 180).replace(/\s+/g, " ").trim();
+    throw new Error(`Census city API request failed (${response.status})${preview ? `: ${preview}` : "."}`);
+  }
+
+  const rawBody = await response.text();
+  let body = null;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    throw new Error("Census city API returned a non-JSON response.");
+  }
+
+  if (!Array.isArray(body) || body.length < 2 || !Array.isArray(body[0])) {
+    throw new Error("Census city API returned an unexpected response shape.");
+  }
+
+  const headers = body[0];
+  const cityRows = body.slice(1).filter((row) => Array.isArray(row));
+  const requestedCity = normalizeCityForCensusMatch(city);
+  if (!requestedCity) {
+    throw new Error("A valid city value is required.");
+  }
+
+  let selectedRow = null;
+  for (const row of cityRows) {
+    const rawName = String(row[0] || "");
+    const placeName = normalizeCityForCensusMatch(rawName.split(",")[0]);
+    if (placeName === requestedCity) {
+      selectedRow = row;
+      break;
+    }
+  }
+
+  if (!selectedRow) {
+    for (const row of cityRows) {
+      const rawName = String(row[0] || "");
+      const placeName = normalizeCityForCensusMatch(rawName.split(",")[0]);
+      if (placeName.includes(requestedCity) || requestedCity.includes(placeName)) {
+        selectedRow = row;
+        break;
+      }
+    }
+  }
+
+  if (!selectedRow) {
+    throw new Error(`Could not find Census place row for ${city}, ${stateAbbr}.`);
+  }
+
+  const get = (code) => {
+    const index = headers.indexOf(code);
+    return index >= 0 ? parseCensusCount(selectedRow[index]) : 0;
+  };
+
+  return {
+    get,
+    source: "census-api-city",
+    placeName: String(selectedRow[0] || `${city}, ${stateAbbr}`),
+  };
+}
+
+async function fetchCensusReporterGettersByZip(zipCode) {
+  const geoId = `86000US${zipCode}`;
+  const url = `https://api.censusreporter.org/1.0/data/show/latest?table_ids=B01001,B03002&geo_ids=${geoId}`;
+  const response = await fetch(url, {
+    headers: {
+      "user-agent": "ReelVotes/1.0 (contact: rohan@reelvotes.com)",
+      "accept": "application/json",
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`Census Reporter request failed (${response.status}).`);
+  }
+  const body = await response.json();
+  const estimate01001 = body?.data?.[geoId]?.B01001?.estimate || {};
+  const estimate03002 = body?.data?.[geoId]?.B03002?.estimate || {};
+  const get = (code) => {
+    const normalized = String(code || "")
+      .replace(/_/g, "")
+      .replace(/E$/i, "");
+    const value = normalized.startsWith("B01001")
+      ? estimate01001[normalized]
+      : estimate03002[normalized];
+    return parseCensusCount(value);
+  };
+  return {get, source: "census-reporter"};
+}
+
+function normalizedTheaterKey(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function getAddressHintForTheaterKey(theaterKey) {
+  const direct = REELSUCCESS_THEATER_ADDRESS_HINTS.get(theaterKey);
+  if (direct) return String(direct).trim();
+
+  const normalized = normalizedTheaterKey(theaterKey);
+  for (const [key, hint] of REELSUCCESS_THEATER_ADDRESS_HINTS.entries()) {
+    if (normalizedTheaterKey(key) === normalized) return String(hint || "").trim();
+  }
+  return "";
+}
+
+function getZipFallbackForTheaterKey(theaterKey, theaterName = "") {
+  const direct = REELSUCCESS_THEATER_ZIP_FALLBACKS.get(theaterKey);
+  if (direct) return extractZipFromText(direct);
+
+  const normalized = normalizedTheaterKey(theaterKey);
+  for (const [key, zip] of REELSUCCESS_THEATER_ZIP_FALLBACKS.entries()) {
+    if (normalizedTheaterKey(key) === normalized) return extractZipFromText(zip);
+  }
+
+  // Fuzzy fallback for known venue aliases.
+  const combined = `${normalizedTheaterKey(theaterKey)} ${String(theaterName || "").toLowerCase()}`;
+  if (combined.includes("new parkway")) return "94612";
+  return null;
+}
+
+async function lookupZipViaNominatim(queryText) {
+  const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=us&limit=1&q=${encodeURIComponent(queryText)}`;
+  const response = await fetch(url, {
+    headers: {
+      "accept": "application/json",
+      "user-agent": "ReelVotes/1.0 (ReelSuccess ZIP lookup)",
+    },
+  });
+  if (!response.ok) return null;
+
+  const rows = await response.json();
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const row = rows[0] || {};
+  const fromAddress = extractZipFromText(row?.address?.postcode || "");
+  if (fromAddress) return fromAddress;
+  return extractZipFromText(row?.display_name || "");
+}
+
+async function lookupZipViaCensus(queryText) {
+  const url = `https://geocoding.geo.census.gov/geocoder/locations/onelineaddress?address=${encodeURIComponent(queryText)}&benchmark=Public_AR_Current&format=json`;
+  const response = await fetch(url);
+  if (!response.ok) return null;
+
+  const body = await response.json();
+  const matches = body?.result?.addressMatches;
+  if (!Array.isArray(matches) || !matches.length) return null;
+
+  const fromComponents = extractZipFromText(matches[0]?.addressComponents?.zip || "");
+  if (fromComponents) return fromComponents;
+  return extractZipFromText(matches[0]?.matchedAddress || "");
+}
+
+async function lookupZipViaZippopotam(city, stateAbbr) {
+  const cleanCity = String(city || "").trim();
+  const cleanState = String(stateAbbr || "").trim().toLowerCase();
+  if (!cleanCity || !cleanState) return null;
+
+  const cityPath = cleanCity.toLowerCase().replace(/\s+/g, "%20");
+  const url = `https://api.zippopotam.us/us/${cleanState}/${cityPath}`;
+  const response = await fetch(url, {
+    headers: {
+      "accept": "application/json",
+      "user-agent": "ReelVotes/1.0 (city ZIP fallback)",
+    },
+  });
+  if (!response.ok) return null;
+
+  const body = await response.json();
+  const places = Array.isArray(body?.places) ? body.places : [];
+  for (const place of places) {
+    const zip = extractZipFromText(place?.["post code"] || place?.["postcode"] || body?.["post code"] || "");
+    if (zip) return zip;
+  }
+
+  return extractZipFromText(body?.["post code"] || "");
+}
+
+exports.reelSuccessResolveTheaterZip = onCall(REELSUCCESS_CALL_OPTIONS, async (request) => {
+  await assertReelSuccessRequester(request);
+  const theaterKey = sanitizeTheaterKey(request.data?.theaterKey);
+  const theaterName = String(request.data?.theaterName || "").trim();
+  const theaterCityState = String(request.data?.theaterCityState || "").trim();
+  const addressHint = getAddressHintForTheaterKey(theaterKey);
+
+  const zipFallback = getZipFallbackForTheaterKey(theaterKey, theaterName);
+  if (zipFallback) {
+    return {ok: true, zipCode: zipFallback, source: "fallback-map", query: theaterKey};
+  }
+
+  const keyParts = theaterKey.split("|");
+  const nameFromKey = String(keyParts[1] || "").trim();
+  const cityFromKey = String(keyParts[2] || "").trim();
+
+  const candidates = [
+    addressHint,
+    `${theaterName} ${theaterCityState || cityFromKey}`.trim(),
+    `${nameFromKey || theaterName} ${cityFromKey || theaterCityState}`.trim(),
+    theaterCityState || cityFromKey,
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      const nominatimZip = await lookupZipViaNominatim(candidate);
+      if (nominatimZip) {
+        return {ok: true, zipCode: nominatimZip, source: "nominatim", query: candidate};
+      }
+    } catch (error) {
+      logger.warn("Nominatim ZIP lookup failed", {candidate, error: error?.message || String(error)});
+    }
+
+    try {
+      const censusZip = await lookupZipViaCensus(candidate);
+      if (censusZip) {
+        return {ok: true, zipCode: censusZip, source: "census", query: candidate};
+      }
+    } catch (error) {
+      logger.warn("Census ZIP lookup failed", {candidate, error: error?.message || String(error)});
+    }
+  }
+
+  return {ok: false, zipCode: null, attemptedQueries: candidates};
+});
+
+exports.reelSuccessGetCensusDemographics = onCall(REELSUCCESS_CALL_OPTIONS, async (request) => {
+  await assertReelSuccessRequester(request);
+  const zipCode = extractZipFromText(request.data?.zipCode);
+  if (!zipCode) {
+    throw new HttpsError("invalid-argument", "A valid ZIP code is required.");
+  }
+  let provider = "census-api";
+  let get = null;
+  try {
+    const result = await fetchCensusGettersByZip(zipCode);
+    get = result.get;
+    provider = result.source;
+  } catch (primaryError) {
+    logger.warn("Primary Census API lookup failed, attempting Census Reporter fallback", {
+      zipCode,
+      error: primaryError?.message || String(primaryError),
+    });
+    try {
+      const fallbackResult = await fetchCensusReporterGettersByZip(zipCode);
+      get = fallbackResult.get;
+      provider = fallbackResult.source;
+    } catch (fallbackError) {
+      throw new HttpsError(
+        "unavailable",
+        `Census data unavailable right now. Primary error: ${primaryError?.message || String(primaryError)}. Fallback error: ${fallbackError?.message || String(fallbackError)}.`,
+      );
+    }
+  }
+
+  return {
+    ok: true,
+    zipCode,
+    fetchedAt: new Date().toISOString(),
+    provider,
+    breakdown: buildCensusBreakdown(get),
+  };
+});
+
+exports.reelSuccessGetCityDemographics = onCall(REELSUCCESS_CALL_OPTIONS, async (request) => {
+  await assertReelSuccessRequester(request);
+  const city = sanitizeTextField(request.data?.city, {required: true, maxLength: 120});
+  const stateAbbr = sanitizeTextField(request.data?.stateAbbr || request.data?.state, {required: true, maxLength: 20});
+  const normalizedState = String(stateAbbr || "").trim().toUpperCase();
+
+  let provider = "census-api-city";
+  let get = null;
+  let placeName = `${city}, ${normalizedState}`;
+
+  // 1) Preferred path: pull direct place-level demographics from Census API.
+  try {
+    const result = await fetchCensusGettersByCity(city, normalizedState);
+    get = result.get;
+    provider = result.source;
+    placeName = result.placeName || placeName;
+  } catch (primaryError) {
+    logger.warn("Direct city-level Census lookup failed, attempting Census Reporter city fallback", {
+      city,
+      stateAbbr: normalizedState,
+      error: primaryError?.message || String(primaryError),
+    });
+
+    // 2) Fallback path A: direct city-level Census Reporter lookup.
+    try {
+      const cityReporterResult = await fetchCensusReporterGettersByCity(city, normalizedState);
+      get = cityReporterResult.get;
+      provider = cityReporterResult.source;
+      placeName = cityReporterResult.placeName || placeName;
+    } catch (reporterCityError) {
+      logger.warn("Census Reporter city fallback failed, attempting city->ZIP fallback", {
+        city,
+        stateAbbr: normalizedState,
+        error: reporterCityError?.message || String(reporterCityError),
+      });
+
+      // 3) Fallback path B: resolve a representative city ZIP, then reuse ZIP-level demographics pipeline.
+      const cityQuery = `${city}, ${normalizedState}`.trim();
+      let resolvedZip = null;
+      let zipResolutionSource = "";
+
+      try {
+        const nominatimZip = await lookupZipViaNominatim(cityQuery);
+        if (nominatimZip) {
+          resolvedZip = nominatimZip;
+          zipResolutionSource = "nominatim";
+        }
+      } catch (error) {
+        logger.warn("City fallback ZIP lookup via Nominatim failed", {
+          cityQuery,
+          error: error?.message || String(error),
+        });
+      }
+
+      if (!resolvedZip) {
+        try {
+          const censusZip = await lookupZipViaCensus(cityQuery);
+          if (censusZip) {
+            resolvedZip = censusZip;
+            zipResolutionSource = "census-geocoder";
+          }
+        } catch (error) {
+          logger.warn("City fallback ZIP lookup via Census geocoder failed", {
+            cityQuery,
+            error: error?.message || String(error),
+          });
+        }
+      }
+
+      if (!resolvedZip) {
+        try {
+          const zippopotamZip = await lookupZipViaZippopotam(city, normalizedState);
+          if (zippopotamZip) {
+            resolvedZip = zippopotamZip;
+            zipResolutionSource = "zippopotam";
+          }
+        } catch (error) {
+          logger.warn("City fallback ZIP lookup via Zippopotam.us failed", {
+            city,
+            stateAbbr: normalizedState,
+            error: error?.message || String(error),
+          });
+        }
+      }
+
+      if (!resolvedZip) {
+        throw new HttpsError(
+          "unavailable",
+          `City-level Census data unavailable right now for ${city}, ${normalizedState}. Primary error: ${primaryError?.message || String(primaryError)}. Reporter city fallback error: ${reporterCityError?.message || String(reporterCityError)}. ZIP fallback resolution failed for ${cityQuery}.`,
+        );
+      }
+
+      try {
+        const zipResult = await fetchCensusGettersByZip(resolvedZip);
+        get = zipResult.get;
+        provider = `${zipResult.source}-via-city-zip-${zipResolutionSource}`;
+        placeName = `${city}, ${normalizedState} (ZIP ${resolvedZip})`;
+      } catch (zipPrimaryError) {
+        logger.warn("City fallback ZIP->Census API failed, attempting Census Reporter fallback", {
+          city,
+          stateAbbr: normalizedState,
+          resolvedZip,
+          error: zipPrimaryError?.message || String(zipPrimaryError),
+        });
+
+        try {
+          const fallbackResult = await fetchCensusReporterGettersByZip(resolvedZip);
+          get = fallbackResult.get;
+          provider = `${fallbackResult.source}-via-city-zip-${zipResolutionSource}`;
+          placeName = `${city}, ${normalizedState} (ZIP ${resolvedZip})`;
+        } catch (zipFallbackError) {
+          throw new HttpsError(
+            "unavailable",
+            `City-level Census data unavailable right now for ${city}, ${normalizedState}. Primary error: ${primaryError?.message || String(primaryError)}. Reporter city fallback error: ${reporterCityError?.message || String(reporterCityError)}. ZIP fallback errors: ${zipPrimaryError?.message || String(zipPrimaryError)} / ${zipFallbackError?.message || String(zipFallbackError)}.`,
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    city,
+    stateAbbr: normalizedState,
+    placeName,
+    fetchedAt: new Date().toISOString(),
+    provider,
+    breakdown: buildCensusBreakdown(get),
+  };
+});
+
+exports.reelSuccessGetCityAffinityEnrichment = onCall(
+  {
+    ...REELSUCCESS_CALL_OPTIONS,
+    secrets: [GEMINI_CITY_AFFINITY_API_KEY],
+  },
+  async (request) => {
+    await assertReelSuccessRequester(request);
+
+    const movie = request.data?.movie || {};
+    const canonicalMovieId = sanitizeTextField(request.data?.canonicalMovieId || movie.canonicalMovieId, {
+      required: true,
+      maxLength: 80,
+    });
+    const city = sanitizeTextField(request.data?.city, {required: true, maxLength: 120});
+    const state = sanitizeTextField(request.data?.state, {required: true, maxLength: 40});
+    const theaterName = sanitizeTextField(request.data?.theaterName, {required: false, maxLength: 180});
+    const venueType = sanitizeTextField(request.data?.venueType, {required: false, maxLength: 40});
+    const schemaVersion = sanitizeTextField(request.data?.schemaVersion || CITY_AFFINITY_SCHEMA_VERSION, {
+      required: false,
+      maxLength: 20,
+    }) || CITY_AFFINITY_SCHEMA_VERSION;
+
+    const normalizedCityState = normalizeCityStateCacheKey(city, state);
+    if (!normalizedCityState) {
+      throw new HttpsError("invalid-argument", "city/state are required to build cache key.");
+    }
+
+    const cacheKey = `${canonicalMovieId}|${normalizedCityState}|${schemaVersion}`;
+    const cacheId = crypto.createHash("sha256").update(cacheKey).digest("hex");
+    const cacheRef = db.collection(CITY_AFFINITY_COLLECTION).doc(cacheId);
+    const cacheSnap = await cacheRef.get();
+    if (cacheSnap.exists) {
+      const cached = cacheSnap.data() || {};
+      const enrichment = normalizeAffinityPayload(cached.enrichment || {});
+      return {
+        ok: true,
+        status: "cached",
+        cacheKey,
+        schemaVersion,
+        enrichment,
+        sourceModel: cached.sourceModel || null,
+        updatedAt: cached.updatedAt || null,
+      };
+    }
+
+    const sanitizedMovie = {
+      canonicalMovieId,
+      title: sanitizeTextField(movie.title, {required: true, maxLength: 200}),
+      releaseYear: sanitizeTextField(movie.releaseYear, {required: false, maxLength: 8}),
+      overview: sanitizeTextField(movie.overview, {required: false, maxLength: 2000}),
+      genres: Array.isArray(movie.genres) ? movie.genres.slice(0, 20).map((value) => sanitizeTextField(value, {required: false, maxLength: 80})).filter(Boolean) : [],
+      keywords: Array.isArray(movie.keywords) ? movie.keywords.slice(0, 40).map((value) => sanitizeTextField(value, {required: false, maxLength: 80})).filter(Boolean) : [],
+      directors: Array.isArray(movie.directors) ? movie.directors.slice(0, 8).map((value) => sanitizeTextField(value, {required: false, maxLength: 100})).filter(Boolean) : [],
+      cast: Array.isArray(movie.cast) ? movie.cast.slice(0, 16).map((value) => sanitizeTextField(value, {required: false, maxLength: 100})).filter(Boolean) : [],
+      originalLanguage: sanitizeTextField(movie.originalLanguage, {required: false, maxLength: 40}),
+      productionCountries: Array.isArray(movie.productionCountries) ? movie.productionCountries.slice(0, 12).map((value) => sanitizeTextField(value, {required: false, maxLength: 80})).filter(Boolean) : [],
+    };
+
+    let apiKey = "";
+    let modelName = "gemini-2.5-flash-lite";
+    try {
+      apiKey = String(GEMINI_CITY_AFFINITY_API_KEY.value() || "").trim();
+    } catch {
+      apiKey = "";
+    }
+    try {
+      modelName = String(GEMINI_CITY_AFFINITY_MODEL.value() || "gemini-2.5-flash-lite").trim() || "gemini-2.5-flash-lite";
+    } catch {
+      modelName = "gemini-2.5-flash-lite";
+    }
+
+    let status = "generated";
+    let enrichment = null;
+    let sourceModel = modelName;
+
+    if (!apiKey) {
+      status = "deterministic-fallback";
+      sourceModel = null;
+      enrichment = buildDeterministicCityAffinityFallback({
+        movie: sanitizedMovie,
+        city,
+        state,
+        theaterName,
+        venueType,
+      });
+    } else {
+      try {
+        const prompt = buildCityAffinityPrompt({
+          movie: sanitizedMovie,
+          city,
+          state,
+          theaterName,
+          venueType,
+        });
+        enrichment = await callGeminiCityAffinity({
+          apiKey,
+          model: modelName,
+          prompt,
+        });
+      } catch (error) {
+        logger.warn("Gemini city-affinity call failed, using deterministic fallback", {
+          canonicalMovieId,
+          city,
+          state,
+          error: error?.message || String(error),
+        });
+        status = "deterministic-fallback";
+        sourceModel = modelName;
+        enrichment = buildDeterministicCityAffinityFallback({
+          movie: sanitizedMovie,
+          city,
+          state,
+          theaterName,
+          venueType,
+        });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    await cacheRef.set({
+      cacheKey,
+      canonicalMovieId,
+      normalizedCityState,
+      schemaVersion,
+      enrichment,
+      sourceModel,
+      status,
+      updatedAt: nowIso,
+      createdAt: nowIso,
+      movie: {
+        title: sanitizedMovie.title,
+        releaseYear: sanitizedMovie.releaseYear || null,
+      },
+      city,
+      state,
+      theaterName: theaterName || null,
+      venueType: venueType || null,
+    }, {merge: true});
+
+    return {
+      ok: true,
+      status,
+      cacheKey,
+      schemaVersion,
+      enrichment,
+      sourceModel,
+      updatedAt: nowIso,
+    };
+  },
+);
+
+async function fetchCensusReporterGettersByCity(city, stateAbbr) {
+  const query = `${String(city || "").trim()}, ${String(stateAbbr || "").trim()}`.trim();
+  if (!query || query === ",") {
+    throw new Error("City/state are required for Census Reporter city lookup.");
+  }
+
+  const searchUrl = `https://api.censusreporter.org/1.0/geo/search?q=${encodeURIComponent(query)}&sumlevel=160`;
+  const searchResponse = await fetch(searchUrl, {
+    headers: {
+      "user-agent": "ReelVotes/1.0 (contact: rohan@reelvotes.com)",
+      "accept": "application/json",
+    },
+  });
+  if (!searchResponse.ok) {
+    throw new Error(`Census Reporter city search failed (${searchResponse.status}).`);
+  }
+
+  const searchBody = await searchResponse.json();
+  const resultRows = Array.isArray(searchBody?.results) ? searchBody.results : [];
+  const targetCity = normalizeCityForCensusMatch(city);
+  const targetState = String(stateAbbr || "").trim().toUpperCase();
+
+  let selected = null;
+  for (const row of resultRows) {
+    const rowName = String(row?.name || "");
+    const rowGeoid = String(row?.full_geoid || "");
+    const [cityPart, statePart = ""] = rowName.split(",").map((part) => String(part || "").trim());
+    if (!rowGeoid.startsWith("16000US")) continue;
+    if (normalizeCityForCensusMatch(cityPart) !== targetCity) continue;
+    if (targetState && statePart.toUpperCase() !== targetState) continue;
+    selected = row;
+    break;
+  }
+
+  if (!selected) {
+    selected = resultRows.find((row) => String(row?.full_geoid || "").startsWith("16000US")) || null;
+  }
+  if (!selected) {
+    throw new Error(`No Census Reporter place result found for ${query}.`);
+  }
+
+  const geoId = String(selected.full_geoid || "").trim();
+  const placeName = String(selected.name || query).trim();
+  const dataUrl = `https://api.censusreporter.org/1.0/data/show/latest?table_ids=B01001,B03002&geo_ids=${encodeURIComponent(geoId)}`;
+  const dataResponse = await fetch(dataUrl, {
+    headers: {
+      "user-agent": "ReelVotes/1.0 (contact: rohan@reelvotes.com)",
+      "accept": "application/json",
+    },
+  });
+  if (!dataResponse.ok) {
+    throw new Error(`Census Reporter city data failed (${dataResponse.status}).`);
+  }
+
+  const dataBody = await dataResponse.json();
+  const estimate01001 = dataBody?.data?.[geoId]?.B01001?.estimate || {};
+  const estimate03002 = dataBody?.data?.[geoId]?.B03002?.estimate || {};
+  const get = (code) => {
+    const normalized = String(code || "")
+      .replace(/_/g, "")
+      .replace(/E$/i, "");
+    const value = normalized.startsWith("B01001")
+      ? estimate01001[normalized]
+      : estimate03002[normalized];
+    return parseCensusCount(value);
+  };
+
+  return {get, source: "census-reporter-city", placeName};
+}
 
 exports.reelSuccessGetTheaterInsights = onCall(REELSUCCESS_CALL_OPTIONS, async (request) => {
   await assertReelSuccessRequester(request);
@@ -6305,62 +7738,8 @@ exports.reelSuccessGetTheaterInsights = onCall(REELSUCCESS_CALL_OPTIONS, async (
   return {
     ok: true,
     dataVersion: metadata?.created_at || null,
-    profile,
-    similar_theaters: [],
+    theater: profile,
     recommendations: [],
-    recommendations_by_score: null,
-    based_on_similar_theaters: 0,
-  };
-});
-
-exports.reelSuccessGetMyTheater = onCall(REELSUCCESS_CALL_OPTIONS, async (request) => {
-  const requester = await assertReelSuccessRequester(request);
-  const adminEmail = requester.email;
-  const accessData = requester.accessData || await getReelSuccessAccessData(adminEmail);
-  const {theaterIndex, metadata} = loadReelSuccessIndexData();
-
-  let theater = null;
-
-  // 1. Hardcoded admin map (guaranteed correct for known staff)
-  const hardcodedKey = ADMIN_EMAIL_THEATER_KEY_MAP.get(adminEmail);
-  if (hardcodedKey) {
-    theater = theaterIndex.find((row) => row.theater_key === hardcodedKey) || null;
-  }
-
-  // 2. Explicit theater_key stored on the Firestore access record
-  const requestedTheaterKey = String(accessData?.theater_key || accessData?.theaterKey || "").trim();
-  if (!theater && requestedTheaterKey) {
-    theater = theaterIndex.find((row) => row.theater_key === requestedTheaterKey) || null;
-  }
-
-  // 3. theater_code or theater_name on the access record
-  const requestedTheaterCode = normalizeSearchQuery(accessData?.theater_code || accessData?.theaterCode || "");
-  const requestedTheaterName = normalizeSearchQuery(accessData?.theater_name || accessData?.theaterName || "");
-
-  if (!theater && requestedTheaterCode) {
-    theater = theaterIndex.find((row) => normalizeSearchQuery(row.theater_code) === requestedTheaterCode) || null;
-  }
-
-  if (!theater && requestedTheaterName) {
-    theater = theaterIndex.find((row) => normalizeSearchQuery(row.theater_name) === requestedTheaterName) || null;
-  }
-
-  // 4. Heuristic inference from login email domain/local part
-  if (!theater) {
-    theater = inferTheaterFromEmail(adminEmail, theaterIndex);
-  }
-
-  if (!theater) {
-    throw new HttpsError(
-      "not-found",
-      "No theater could be inferred from this ReelSuccess login email. Add theater_key to the user's access record.",
-    );
-  }
-
-  return {
-    ok: true,
-    dataVersion: metadata?.created_at || null,
-    theater,
   };
 });
 
@@ -6825,6 +8204,11 @@ Object.assign(exports, require("./reelsuccess-sales").createSalesApi({
   HttpsError,
   assertReelSuccessRequester,
   assertTheaterScope,
+}));
+
+Object.assign(exports, require("./theater-recommendations").createTheatricalRecommendationApi({
+  db,
+  admin,
 }));
 
 // Create and deploy your first functions

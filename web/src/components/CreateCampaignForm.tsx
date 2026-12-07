@@ -1,43 +1,59 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import type { User } from "firebase/auth";
 import { createCampaign } from "../lib/firebase";
 import { auth, isPopupSignInCancellation, onAuthStateChanged, signInWithGoogle, signOut } from "../lib/firebase-auth";
 import { CAMPAIGN_MOVIE_CHOICES_REQUIRED } from "../lib/campaign-policy";
 import { searchMoviesByQuery, type MovieSearchResult } from "../lib/tmdb";
-import { publicListDeadTimeSlots, publicListTheaters } from "../lib/firebase-core";
-
-type DeadTimeSlotOption = {
-  slotId: string;
-  theaterKey: string;
-  theaterName: string;
-  market: string;
-  dayOfWeek: string;
-  timeLabel: string;
-  screeningDateTime: string;
-  label: string;
-  ticketPrice: number | null;
-  licensingFee: number | null;
-};
+import { publicListTheaters } from "../lib/firebase-core";
 
 type SubmitState = "idle" | "submitting" | "success";
 
-function splitTheaters(value: string): string[] {
-  return String(value || "")
-    .split("\n")
-    .map((row) => row.trim())
-    .filter(Boolean)
-    .slice(0, 10);
+type TheaterOption = {
+  theaterKey: string;
+  theaterName: string;
+  theaterCityState: string;
+};
+
+type TimeWindowOption = {
+  id: string;
+  label: string;
+};
+
+const LEAD_TIME_DAYS = 30;
+const SELECTABLE_WINDOW_DAYS = 30;
+
+const TIME_WINDOW_OPTIONS: TimeWindowOption[] = [
+  { id: "matinee", label: "Matinee window (1:00 PM - 4:00 PM)" },
+  { id: "prime", label: "Prime window (6:00 PM - 9:00 PM)" },
+  { id: "late", label: "Late-night window (9:30 PM - 11:59 PM)" },
+];
+
+function localIsoDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
 }
 
-function sanitizeCurrency(value: unknown): number | null {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return Number(n.toFixed(2));
+function addDays(date: Date, days: number): Date {
+  const next = new Date(date);
+  next.setDate(next.getDate() + days);
+  return next;
 }
 
-function computeAutoBackingThreshold(ticketPrice: number | null, licensingFee: number | null): number | null {
-  if (!ticketPrice || !licensingFee) return null;
-  return Math.max(10, Math.min(1000, Math.ceil(licensingFee / ticketPrice)));
+function formatReadableDate(isoDate: string): string {
+  const timestamp = Date.parse(`${isoDate}T00:00:00`);
+  if (!Number.isFinite(timestamp)) return isoDate;
+  return new Date(timestamp).toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+
+function buildDateWindowLabel(dateIso: string, timeWindowLabel: string): string {
+  return `${formatReadableDate(dateIso)} · ${timeWindowLabel}`;
 }
 
 export default function CreateCampaignForm() {
@@ -47,9 +63,10 @@ export default function CreateCampaignForm() {
   const [citySuggestions, setCitySuggestions] = useState<string[]>([]);
   const [citySearchLoading, setCitySearchLoading] = useState(false);
   const [showCitySuggestions, setShowCitySuggestions] = useState(false);
-  const [deadTimeSlots, setDeadTimeSlots] = useState<DeadTimeSlotOption[]>([]);
-  const [deadTimeLoading, setDeadTimeLoading] = useState(false);
-  const [selectedDeadTimeSlotId, setSelectedDeadTimeSlotId] = useState("");
+
+  const [theaterOptions, setTheaterOptions] = useState<TheaterOption[]>([]);
+  const [selectedPreferredTheater, setSelectedPreferredTheater] = useState("");
+
   const [choices, setChoices] = useState<string[]>(["", "", ""]);
   const [movieSuggestionsByIndex, setMovieSuggestionsByIndex] = useState<Record<number, MovieSearchResult[]>>({
     0: [],
@@ -62,11 +79,27 @@ export default function CreateCampaignForm() {
     2: false,
   });
   const [activeMovieInputIndex, setActiveMovieInputIndex] = useState<number | null>(null);
-  const [selectedPreferredTheater, setSelectedPreferredTheater] = useState("");
+
+  const [selectedScreeningDate, setSelectedScreeningDate] = useState("");
+  const [selectedTimeWindowId, setSelectedTimeWindowId] = useState<string>(TIME_WINDOW_OPTIONS[1].id);
 
   const [submitState, setSubmitState] = useState<SubmitState>("idle");
   const [errorMessage, setErrorMessage] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
+
+  const earliestAllowedDate = useMemo(() => {
+    return addDays(new Date(), LEAD_TIME_DAYS);
+  }, []);
+
+  const selectableDateOptions = useMemo(() => {
+    return Array.from({ length: SELECTABLE_WINDOW_DAYS }, (_, index) => {
+      const date = addDays(earliestAllowedDate, index);
+      return {
+        value: localIsoDate(date),
+        label: formatReadableDate(localIsoDate(date)),
+      };
+    });
+  }, [earliestAllowedDate]);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => setAuthUser(user));
@@ -74,10 +107,38 @@ export default function CreateCampaignForm() {
   }, []);
 
   useEffect(() => {
+    if (!selectedScreeningDate && selectableDateOptions.length > 0) {
+      setSelectedScreeningDate(selectableDateOptions[0].value);
+    }
+  }, [selectedScreeningDate, selectableDateOptions]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+
+    const prefills = [
+      params.get("movie1") || "",
+      params.get("movie2") || "",
+      params.get("movie3") || "",
+    ].map((value) => String(value || "").trim());
+
+    if (prefills.some(Boolean)) {
+      setChoices((prev) => prev.map((value, index) => prefills[index] || value));
+    }
+
+    const marketPrefill = String(params.get("market") || "").trim();
+    if (marketPrefill) {
+      setMarket((prev) => prev || marketPrefill);
+    }
+  }, []);
+
+  useEffect(() => {
     const query = market.trim();
-    if (query.length < 2 || !showCitySuggestions) {
+    if (query.length < 2) {
       setCitySuggestions([]);
       setCitySearchLoading(false);
+      setTheaterOptions([]);
+      setSelectedPreferredTheater("");
       return;
     }
 
@@ -85,17 +146,46 @@ export default function CreateCampaignForm() {
     setCitySearchLoading(true);
     const timer = window.setTimeout(async () => {
       try {
-        const response: any = await publicListTheaters({ query, limit: 40 });
+        const response: any = await publicListTheaters({ query, limit: 80 });
         if (cancelled) return;
+
         const theaters = Array.isArray(response?.data?.theaters) ? response.data.theaters : [];
-        const deduped = new Set<string>();
+
+        const cities = new Set<string>();
+        const options = new Map<string, TheaterOption>();
         theaters.forEach((row: any) => {
-          const city = String(row?.theater_city_state || row?.city || "").trim();
-          if (city) deduped.add(city);
+          const cityState = String(row?.theater_city_state || row?.city || "").trim();
+          if (cityState) cities.add(cityState);
+
+          const theaterName = String(row?.theater_name || "").trim();
+          const theaterKey = String(row?.theater_key || "").trim();
+          if (!theaterName) return;
+
+          const optionKey = theaterKey || theaterName;
+          if (!options.has(optionKey)) {
+            options.set(optionKey, {
+              theaterKey,
+              theaterName,
+              theaterCityState: cityState,
+            });
+          }
         });
-        setCitySuggestions(Array.from(deduped).slice(0, 12));
+
+        setCitySuggestions(Array.from(cities).slice(0, 12));
+        const nextOptions = Array.from(options.values());
+        setTheaterOptions(nextOptions);
+        setSelectedPreferredTheater((prev) => {
+          if (prev && nextOptions.some((row) => row.theaterName === prev)) {
+            return prev;
+          }
+          return nextOptions[0]?.theaterName || "";
+        });
       } catch {
-        if (!cancelled) setCitySuggestions([]);
+        if (!cancelled) {
+          setCitySuggestions([]);
+          setTheaterOptions([]);
+          setSelectedPreferredTheater("");
+        }
       } finally {
         if (!cancelled) setCitySearchLoading(false);
       }
@@ -105,7 +195,7 @@ export default function CreateCampaignForm() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [market, showCitySuggestions]);
+  }, [market]);
 
   useEffect(() => {
     const timers = choices.map((rawTitle, index) => {
@@ -136,91 +226,6 @@ export default function CreateCampaignForm() {
       });
     };
   }, [choices]);
-
-  useEffect(() => {
-    const marketQuery = market.trim();
-    if (marketQuery.length < 2) {
-      setDeadTimeSlots([]);
-      setDeadTimeLoading(false);
-      setSelectedDeadTimeSlotId("");
-      return;
-    }
-
-    let cancelled = false;
-    setDeadTimeLoading(true);
-
-    const timer = window.setTimeout(async () => {
-      try {
-        const response: any = await publicListDeadTimeSlots({ market: marketQuery, limit: 200 });
-        if (cancelled) return;
-        const rawSlots = Array.isArray(response?.data?.slots) ? response.data.slots : [];
-        const nextSlots: DeadTimeSlotOption[] = rawSlots
-          .map((slot: any) => ({
-            slotId: String(slot?.slotId || "").trim(),
-            theaterKey: String(slot?.theaterKey || "").trim(),
-            theaterName: String(slot?.theaterName || "").trim(),
-            market: String(slot?.market || "").trim(),
-            dayOfWeek: String(slot?.dayOfWeek || "").trim(),
-            timeLabel: String(slot?.timeLabel || "").trim(),
-            screeningDateTime: String(slot?.screeningDateTime || "").trim(),
-            label: String(slot?.label || "").trim(),
-            ticketPrice: sanitizeCurrency(slot?.ticketPrice ?? slot?.ticket_price),
-            licensingFee: sanitizeCurrency(slot?.licensingFee ?? slot?.licenseFee ?? slot?.licensing_fee),
-          }))
-          .filter((slot: DeadTimeSlotOption) => Boolean(slot.slotId));
-
-        setDeadTimeSlots(nextSlots);
-        setSelectedDeadTimeSlotId((prev) => {
-          if (prev && nextSlots.some((slot) => slot.slotId === prev)) {
-            return prev;
-          }
-          return nextSlots.find((slot) => Boolean(slot.screeningDateTime))?.slotId || "";
-        });
-      } catch {
-        if (!cancelled) {
-          setDeadTimeSlots([]);
-          setSelectedDeadTimeSlotId("");
-        }
-      } finally {
-        if (!cancelled) setDeadTimeLoading(false);
-      }
-    }, 220);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [market]);
-
-  const selectedDeadTimeSlot = deadTimeSlots.find((slot) => slot.slotId === selectedDeadTimeSlotId) || null;
-  const selectedDeadTimeLabel = selectedDeadTimeSlot?.label || "";
-
-  const theaterOptions = Array.from(
-    new Map(
-      deadTimeSlots
-        .filter((slot) => Boolean(slot.theaterName || slot.theaterKey))
-        .map((slot) => [slot.theaterKey || slot.theaterName, { theaterKey: slot.theaterKey, theaterName: slot.theaterName }]),
-    ).values(),
-  );
-
-  useEffect(() => {
-    if (selectedDeadTimeSlot?.theaterName) {
-      setSelectedPreferredTheater(selectedDeadTimeSlot.theaterName);
-      return;
-    }
-    if (!theaterOptions.some((row) => row.theaterName === selectedPreferredTheater)) {
-      setSelectedPreferredTheater(theaterOptions[0]?.theaterName || "");
-    }
-  }, [selectedDeadTimeSlotId, selectedDeadTimeSlot?.theaterName, selectedPreferredTheater, theaterOptions]);
-
-  const selectedTheaterSlot =
-    deadTimeSlots.find((slot) => slot.theaterName === selectedPreferredTheater && slot.ticketPrice && slot.licensingFee) ||
-    deadTimeSlots.find((slot) => slot.theaterName === selectedPreferredTheater) ||
-    selectedDeadTimeSlot;
-
-  const thresholdTicketPrice = selectedTheaterSlot?.ticketPrice || null;
-  const thresholdLicensingFee = selectedTheaterSlot?.licensingFee || null;
-  const autoBackingThreshold = computeAutoBackingThreshold(thresholdTicketPrice, thresholdLicensingFee);
 
   async function handleSignIn() {
     setErrorMessage("");
@@ -257,15 +262,31 @@ export default function CreateCampaignForm() {
       return;
     }
 
-    if (!selectedDeadTimeSlot || !selectedDeadTimeSlotId || !selectedDeadTimeLabel) {
-      setErrorMessage("Please select a dead-time day/time slot from local theaters.");
+    if (!selectedScreeningDate) {
+      setErrorMessage("Please choose a campaign date.");
       return;
     }
 
-    if (!selectedDeadTimeSlot.screeningDateTime) {
-      setErrorMessage("Selected dead-time slot must include a screening date/time.");
+    const earliestIso = localIsoDate(earliestAllowedDate);
+    if (selectedScreeningDate < earliestIso) {
+      setErrorMessage(`Campaign date must be at least ${LEAD_TIME_DAYS} days out.`);
       return;
     }
+
+    const selectedTimeWindow = TIME_WINDOW_OPTIONS.find((option) => option.id === selectedTimeWindowId);
+    if (!selectedTimeWindow) {
+      setErrorMessage("Please choose an availability time window.");
+      return;
+    }
+
+    const selectedDateIndex = selectableDateOptions.findIndex((option) => option.value === selectedScreeningDate);
+    if (selectedDateIndex < 0) {
+      setErrorMessage("Choose a date in the open 1-month campaign availability window.");
+      return;
+    }
+
+    const dateRangeEnd = selectableDateOptions[selectableDateOptions.length - 1]?.value || selectedScreeningDate;
+    const dateWindowLabel = buildDateWindowLabel(selectedScreeningDate, selectedTimeWindow.label);
 
     setSubmitState("submitting");
 
@@ -273,18 +294,18 @@ export default function CreateCampaignForm() {
       const response: any = await createCampaign({
         title,
         market,
-        dateWindowLabel: selectedDeadTimeLabel,
-        deadTimeSlotId: selectedDeadTimeSlotId,
+        dateRangeStart: selectedScreeningDate,
+        dateRangeEnd,
+        dateWindowLabel,
         choices: rankedChoices,
         preferredTheaters: selectedPreferredTheater ? [selectedPreferredTheater] : [],
-        backingThreshold: autoBackingThreshold || undefined,
       });
 
       const campaign = response?.data?.campaign;
       setSubmitState("success");
       setSuccessMessage(
         campaign?.slug
-          ? `Campaign created: ${campaign.title}. Slot: ${selectedDeadTimeLabel}. It is now live at /campaigns.`
+          ? `Campaign created: ${campaign.title}. Window starts ${formatReadableDate(selectedScreeningDate)} (${selectedTimeWindow.label}).`
           : "Campaign created successfully.",
       );
 
@@ -292,14 +313,14 @@ export default function CreateCampaignForm() {
       setMarket("");
       setCitySuggestions([]);
       setShowCitySuggestions(false);
-      setDeadTimeSlots([]);
-      setDeadTimeLoading(false);
-      setSelectedDeadTimeSlotId("");
+      setTheaterOptions([]);
+      setSelectedPreferredTheater("");
       setChoices(["", "", ""]);
       setMovieSuggestionsByIndex({ 0: [], 1: [], 2: [] });
       setMovieSearchLoadingByIndex({ 0: false, 1: false, 2: false });
       setActiveMovieInputIndex(null);
-      setSelectedPreferredTheater("");
+      setSelectedScreeningDate(selectableDateOptions[0]?.value || "");
+      setSelectedTimeWindowId(TIME_WINDOW_OPTIONS[1].id);
     } catch (error) {
       setSubmitState("idle");
       setErrorMessage(String((error as any)?.message || "Could not create campaign."));
@@ -352,20 +373,35 @@ export default function CreateCampaignForm() {
               <label className="block text-xs font-semibold uppercase tracking-wide text-ink-faint" htmlFor="campaignMarket">
                 City
               </label>
-              <input
-                id="campaignMarket"
-                required
-                value={market}
-                onFocus={() => setShowCitySuggestions(true)}
-                onBlur={() => window.setTimeout(() => setShowCitySuggestions(false), 120)}
-                onChange={(event) => {
-                  setMarket(event.target.value);
-                  setShowCitySuggestions(true);
-                }}
-                type="text"
-                placeholder="Search city (e.g., Oakland, CA)"
-                className="mt-2 w-full rounded-xl border border-line bg-cream px-4 py-3 text-sm text-ink outline-none transition-colors focus:border-marquee"
-              />
+              <div className="relative mt-2">
+                <input
+                  id="campaignMarket"
+                  required
+                  value={market}
+                  onFocus={() => setShowCitySuggestions(true)}
+                  onBlur={() => window.setTimeout(() => setShowCitySuggestions(false), 120)}
+                  onChange={(event) => {
+                    setMarket(event.target.value);
+                    setShowCitySuggestions(true);
+                  }}
+                  type="text"
+                  placeholder="Search city (e.g., Oakland, CA)"
+                  className="w-full rounded-xl border border-line bg-cream px-4 py-3 pr-10 text-sm text-ink outline-none transition-colors focus:border-marquee"
+                />
+                {market ? (
+                  <button
+                    type="button"
+                    aria-label="Clear city search"
+                    onClick={() => {
+                      setMarket("");
+                      setShowCitySuggestions(false);
+                    }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-1.5 text-ink-faint transition-colors hover:bg-paper hover:text-ink focus:outline-none focus:ring-2 focus:ring-marquee"
+                  >
+                    ×
+                  </button>
+                ) : null}
+              </div>
               {showCitySuggestions && (
                 <div className="mt-2 rounded-xl border border-line bg-cream p-2">
                   {citySearchLoading ? (
@@ -397,43 +433,41 @@ export default function CreateCampaignForm() {
             </div>
 
             <div className="rounded-2xl border border-line bg-paper p-5">
-              <label className="block text-xs font-semibold uppercase tracking-wide text-ink-faint" htmlFor="deadTimeSlot">
-                Available Days + Times
+              <label className="block text-xs font-semibold uppercase tracking-wide text-ink-faint" htmlFor="campaignDate">
+                Campaign date and time window
               </label>
               <select
-                id="deadTimeSlot"
+                id="campaignDate"
                 required
-                value={selectedDeadTimeSlotId}
-                onChange={(event) => setSelectedDeadTimeSlotId(event.target.value)}
+                value={selectedScreeningDate}
+                onChange={(event) => setSelectedScreeningDate(event.target.value)}
                 className="mt-2 w-full rounded-xl border border-line bg-cream px-4 py-3 text-sm text-ink outline-none transition-colors focus:border-marquee"
               >
-                {deadTimeLoading ? (
-                  <option value="">Loading local theater dead-time slots…</option>
-                ) : deadTimeSlots.filter((slot) => Boolean(slot.screeningDateTime)).length > 0 ? (
-                  deadTimeSlots.filter((slot) => Boolean(slot.screeningDateTime)).map((slot) => (
-                    <option key={slot.slotId} value={slot.slotId}>
-                      {slot.label || `${slot.theaterName} • ${slot.dayOfWeek} ${slot.timeLabel}`}
-                    </option>
-                  ))
-                ) : (
-                  <option value="">No dead-time slots found for this city yet</option>
-                )}
+                {selectableDateOptions.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
               </select>
+
+              <select
+                required
+                value={selectedTimeWindowId}
+                onChange={(event) => setSelectedTimeWindowId(event.target.value)}
+                className="mt-2 w-full rounded-xl border border-line bg-cream px-4 py-3 text-sm text-ink outline-none transition-colors focus:border-marquee"
+              >
+                {TIME_WINDOW_OPTIONS.map((option) => (
+                  <option key={option.id} value={option.id}>{option.label}</option>
+                ))}
+              </select>
+
               <p className="mt-3 text-xs text-ink-faint">
-                {selectedDeadTimeSlot ? (
-                  <>
-                    Campaign slot: <strong className="text-ink">{selectedDeadTimeLabel}</strong>
-                  </>
-                ) : (
-                  "Pick your city first, then choose a theater-submitted dead-time slot with a date/time."
-                )}
+                Earliest campaign date is {formatReadableDate(localIsoDate(earliestAllowedDate))}. You can pick any open date in the 1-month window that follows.
               </p>
             </div>
           </div>
 
           <div className="rounded-2xl border border-line bg-paper p-5">
             <p className="text-xs font-semibold uppercase tracking-wide text-ink-faint">Movie choices (initial order)</p>
-            <p className="mt-2 text-xs text-ink-faint">Search TMDB and set Choice 1, 2, and 3. Live ranking changes automatically from votes.</p>
+            <p className="mt-2 text-xs text-ink-faint">Search TMDB and set Choice 1, 2, and 3. If you came from Campaign Lineup, these are preloaded in order.</p>
             <div className="mt-3 grid gap-3">
               {[0, 1, 2].map((index) => {
                 const label = `Choice ${index + 1}`;
@@ -508,7 +542,7 @@ export default function CreateCampaignForm() {
 
           <div className="rounded-2xl border border-line bg-paper p-5">
             <label className="block text-xs font-semibold uppercase tracking-wide text-ink-faint" htmlFor="preferredTheater">
-              Preferred theater
+              Preferred theater (optional)
             </label>
             <select
               id="preferredTheater"
@@ -516,35 +550,14 @@ export default function CreateCampaignForm() {
               onChange={(event) => setSelectedPreferredTheater(event.target.value)}
               className="mt-2 w-full rounded-xl border border-line bg-cream px-4 py-3 text-sm text-ink outline-none transition-colors focus:border-marquee"
             >
-              {theaterOptions.length > 0 ? (
-                theaterOptions.map((row) => (
-                  <option key={row.theaterKey || row.theaterName} value={row.theaterName}>
-                    {row.theaterName}
-                  </option>
-                ))
-              ) : (
-                <option value="">No theater options for this city yet</option>
-              )}
+              <option value="">No preferred theater</option>
+              {theaterOptions.map((row) => (
+                <option key={row.theaterKey || row.theaterName} value={row.theaterName}>
+                  {row.theaterName}{row.theaterCityState ? ` · ${row.theaterCityState}` : ""}
+                </option>
+              ))}
             </select>
-            <p className="mt-2 text-xs text-ink-faint">Options are theaters in this city that currently have dead-time slots.</p>
-          </div>
-
-          <div className="rounded-2xl border border-line bg-paper p-5">
-            <p className="text-xs font-semibold uppercase tracking-wide text-ink-faint">Backing threshold</p>
-            {autoBackingThreshold ? (
-              <div className="mt-2 space-y-1 text-sm leading-relaxed text-ink-soft">
-                <p>
-                  Auto threshold for <strong className="text-ink">{selectedPreferredTheater || selectedTheaterSlot?.theaterName || "selected theater"}</strong>: <strong className="text-ink">{autoBackingThreshold} backers</strong>
-                </p>
-                <p className="text-xs text-ink-faint">
-                  Based on estimated ticket price ${thresholdTicketPrice?.toFixed(2)} and licensing fee ${thresholdLicensingFee?.toFixed(2)}.
-                </p>
-              </div>
-            ) : (
-              <p className="mt-2 text-sm leading-relaxed text-ink-soft">
-                Threshold will auto-fill when the selected theater has both ticket price and licensing fee saved on its dead-time slot.
-              </p>
-            )}
+            <p className="mt-2 text-xs text-ink-faint">This helps route theater outreach but does not block campaign creation.</p>
           </div>
 
           {errorMessage && <p className="rounded-xl border border-red-300/30 bg-red-900/20 p-3 text-sm text-red-200">{errorMessage}</p>}

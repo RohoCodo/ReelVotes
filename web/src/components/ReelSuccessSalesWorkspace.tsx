@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   confirmSalesImport, downloadCsv, getSalesAnalytics, listSalesImports,
   previewSalesImport, salesErrorMessage,
@@ -6,6 +6,7 @@ import {
   type SalesFilters, type SalesImport, type SalesRecord,
 } from "../lib/reelsuccess-sales";
 import { searchMoviesByQuery, type MovieSearchResult } from "../lib/tmdb";
+import { reelSuccessGetCensusDemographics, reelSuccessGetCityDemographics, reelSuccessResolveTheaterZip } from "../lib/firebase";
 
 export type SalesView = "overview" | "performance" | "imports";
 const inputClass = "min-w-0 rounded-xl border border-line bg-cream px-3 py-2.5 text-sm text-ink";
@@ -16,6 +17,419 @@ const dateString = (date: Date) => date.toISOString().slice(0, 10);
 const number = (value: number | null, digits = 0) => value === null ? "Not reported" : value.toLocaleString(undefined, { maximumFractionDigits: digits });
 const money = (value: number | null) => value === null ? "Not reported" : new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(value / 100);
 const percent = (value: number | null) => value === null ? "Not reported" : `${(value * 100).toFixed(1)}%`;
+const audienceStoragePrefix = "reelsuccess:audience-profile:";
+const audienceStaleMs = 90 * dayMs;
+
+type AudienceTab = "current" | "served" | "unserved";
+type DemographicDimension = "age" | "ethnicity" | "gender";
+
+interface DemographicBreakdown {
+  age: Record<string, number>;
+  ethnicity: Record<string, number>;
+  gender: Record<string, number>;
+}
+
+interface AudienceProfilePayload {
+  updatedAt: string;
+  sourceFileName: string;
+  current: DemographicBreakdown;
+  served: DemographicBreakdown;
+  unserved: DemographicBreakdown;
+}
+
+interface CensusAudienceProfile {
+  geographyLabel: string;
+  geographyType: "zip" | "city";
+  fetchedAt: string;
+  breakdown: DemographicBreakdown;
+}
+
+interface BuildingOccupancyInsight {
+  building: string;
+  screenings: number;
+  titles: number;
+  avgOccupancy: number;
+  baselineOccupancy: number;
+  occupancyIndex: number;
+  disagreementCount: number;
+}
+
+interface ScheduleDisagreement {
+  movieTitle: string;
+  building: string;
+  slot: string;
+  screenings: number;
+  avgOccupancy: number;
+  occupancyIndex: number;
+  signal: "underperforming" | "strong";
+}
+
+interface OccupancyIndexInsights {
+  overallAvgIndex: number;
+  underperformingRate: number;
+  buildings: BuildingOccupancyInsight[];
+  disagreements: ScheduleDisagreement[];
+}
+
+interface UploadAudienceCsvRow {
+  dimension: DemographicDimension;
+  bucket: string;
+  servedCount: number;
+  unservedCount: number;
+  currentCount: number;
+}
+
+function emptyBreakdown(): DemographicBreakdown {
+  return { age: {}, ethnicity: {}, gender: {} };
+}
+
+function toCount(value: unknown): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.round(parsed);
+}
+
+function normalizeDimension(value: string): DemographicDimension | null {
+  const raw = String(value || "").trim().toLowerCase();
+  if (raw === "age") return "age";
+  if (raw === "ethnicity" || raw === "race") return "ethnicity";
+  if (raw === "gender" || raw === "sex") return "gender";
+  return null;
+}
+
+function parseCsvLine(line: string): string[] {
+  const cells: string[] = [];
+  let current = "";
+  let quoted = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (quoted && line[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        quoted = !quoted;
+      }
+      continue;
+    }
+    if (ch === "," && !quoted) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseAudienceCsv(rawCsv: string): UploadAudienceCsvRow[] {
+  const rows = rawCsv.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (rows.length < 2) {
+    throw new Error("CSV must include a header row and at least one data row.");
+  }
+
+  const headers = parseCsvLine(rows[0]).map((header) => header.trim().toLowerCase());
+  const index = (name: string) => headers.findIndex((header) => header === name);
+
+  const dimensionIndex = index("dimension");
+  const bucketIndex = index("bucket");
+  const servedIndex = index("served_count");
+  const unservedIndex = index("unserved_count");
+  const currentIndex = index("current_count");
+
+  if (dimensionIndex < 0 || bucketIndex < 0 || servedIndex < 0 || unservedIndex < 0) {
+    throw new Error("CSV headers must include: dimension, bucket, served_count, unserved_count (optional: current_count).");
+  }
+
+  const parsedRows: UploadAudienceCsvRow[] = [];
+
+  rows.slice(1).forEach((line, idx) => {
+    const cells = parseCsvLine(line);
+    const dimension = normalizeDimension(cells[dimensionIndex] || "");
+    const bucket = String(cells[bucketIndex] || "").trim();
+    if (!dimension || !bucket) return;
+
+    const servedCount = toCount(cells[servedIndex]);
+    const unservedCount = toCount(cells[unservedIndex]);
+    const explicitCurrent = currentIndex >= 0 ? toCount(cells[currentIndex]) : 0;
+    const currentCount = explicitCurrent > 0 ? explicitCurrent : servedCount + unservedCount;
+
+    if (servedCount <= 0 && unservedCount <= 0 && currentCount <= 0) {
+      return;
+    }
+
+    parsedRows.push({
+      dimension,
+      bucket,
+      servedCount,
+      unservedCount,
+      currentCount,
+    });
+
+    if (parsedRows.length > 2000) {
+      throw new Error(`CSV has too many rows near line ${idx + 2}.`);
+    }
+  });
+
+  if (!parsedRows.length) {
+    throw new Error("No usable demographic rows found. Add rows with valid dimension, bucket, and counts.");
+  }
+
+  return parsedRows;
+}
+
+function buildAudiencePayload(rows: UploadAudienceCsvRow[], sourceFileName: string): AudienceProfilePayload {
+  const current = emptyBreakdown();
+  const served = emptyBreakdown();
+  const unserved = emptyBreakdown();
+
+  for (const row of rows) {
+    const dimension = row.dimension;
+    current[dimension][row.bucket] = (current[dimension][row.bucket] || 0) + row.currentCount;
+    served[dimension][row.bucket] = (served[dimension][row.bucket] || 0) + row.servedCount;
+    unserved[dimension][row.bucket] = (unserved[dimension][row.bucket] || 0) + row.unservedCount;
+  }
+
+  return {
+    updatedAt: new Date().toISOString(),
+    sourceFileName,
+    current,
+    served,
+    unserved,
+  };
+}
+
+function normalizeForChart(input: Record<string, number>) {
+  const entries = Object.entries(input)
+    .map(([label, count]) => ({ label, count: toCount(count) }))
+    .filter((entry) => entry.count > 0)
+    .sort((a, b) => b.count - a.count);
+
+  const total = entries.reduce((sum, entry) => sum + entry.count, 0);
+  return entries.map((entry) => ({
+    ...entry,
+    percent: total > 0 ? (entry.count / total) * 100 : 0,
+  }));
+}
+
+function formatAgeDays(dateIso: string): string {
+  const parsed = Date.parse(dateIso);
+  if (!Number.isFinite(parsed)) return "";
+  const days = Math.max(0, Math.floor((Date.now() - parsed) / dayMs));
+  return `${days} day${days === 1 ? "" : "s"} ago`;
+}
+
+function parseCensusCount(raw: unknown): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0;
+}
+
+function extractZipCode(value: string | null | undefined): string | null {
+  const match = String(value || "").match(/\b(\d{5})(?:-\d{4})?\b/);
+  return match?.[1] || null;
+}
+
+function parseCityState(value: string | null | undefined): { city: string; stateAbbr: string } {
+  const raw = String(value || "").trim();
+  if (!raw) return { city: "", stateAbbr: "" };
+  const parts = raw.split(",").map((part) => part.trim()).filter(Boolean);
+  if (parts.length === 0) return { city: "", stateAbbr: "" };
+  if (parts.length === 1) return { city: parts[0], stateAbbr: "" };
+  return {
+    city: parts[0],
+    stateAbbr: parts[1].slice(0, 2).toUpperCase(),
+  };
+}
+
+async function lookupTheaterZipCode(theaterKey: string, theaterName: string, theaterCityState?: string): Promise<string | null> {
+  const response: any = await reelSuccessResolveTheaterZip({
+    theaterKey,
+    theaterName,
+    theaterCityState,
+  });
+  const payload = response?.data || {};
+  const zip = extractZipCode(payload?.zipCode);
+  return zip || null;
+}
+
+async function fetchCurrentDemographicsFromCensus(zipCode: string): Promise<CensusAudienceProfile> {
+  const response: any = await reelSuccessGetCensusDemographics({ zipCode });
+  const payload = response?.data || {};
+  const resolvedZip = extractZipCode(payload?.zipCode) || zipCode;
+  if (!payload?.breakdown) {
+    throw new Error("Census demographics payload was empty.");
+  }
+
+  return {
+    geographyLabel: `ZIP ${resolvedZip}`,
+    geographyType: "zip",
+    fetchedAt: String(payload?.fetchedAt || new Date().toISOString()),
+    breakdown: payload.breakdown as DemographicBreakdown,
+  };
+}
+
+async function fetchCurrentDemographicsFromCity(city: string, stateAbbr: string): Promise<CensusAudienceProfile> {
+  const response: any = await reelSuccessGetCityDemographics({ city, stateAbbr });
+  const payload = response?.data || {};
+  if (!payload?.breakdown) {
+    throw new Error("City-level Census demographics payload was empty.");
+  }
+
+  const placeName = String(payload?.placeName || `${city}, ${stateAbbr}`).trim();
+  return {
+    geographyLabel: placeName,
+    geographyType: "city",
+    fetchedAt: String(payload?.fetchedAt || new Date().toISOString()),
+    breakdown: payload.breakdown as DemographicBreakdown,
+  };
+}
+
+function safeWeekday(dateIso: string): number {
+  const parsed = Date.parse(`${dateIso}T00:00:00`);
+  if (!Number.isFinite(parsed)) return -1;
+  return new Date(parsed).getDay();
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  if (value < 0) return 0;
+  if (value > 1) return 1;
+  return value;
+}
+
+function slotKeyForScreening(row: SalesRecord): string {
+  return `${row.auditorium || "Unknown"}|${safeWeekday(row.screeningDate)}|${row.startTime || "Unknown"}`;
+}
+
+function buildOccupancyIndexInsights(data: SalesAnalytics): OccupancyIndexInsights {
+  const validRows = data.screenings.filter((row) => {
+    const sold = row.ticketsSold;
+    const cap = row.capacity;
+    return sold !== null && cap !== null && cap > 0;
+  });
+
+  if (!validRows.length) {
+    return {
+      overallAvgIndex: 0,
+      underperformingRate: 0,
+      buildings: [],
+      disagreements: [],
+    };
+  }
+
+  const slotTotals = new Map<string, { sum: number; count: number }>();
+  for (const row of validRows) {
+    const occupancy = clamp01((row.ticketsSold || 0) / (row.capacity || 1));
+    const key = slotKeyForScreening(row);
+    const existing = slotTotals.get(key) || { sum: 0, count: 0 };
+    existing.sum += occupancy;
+    existing.count += 1;
+    slotTotals.set(key, existing);
+  }
+
+  const buildingAgg = new Map<string, {
+    screenings: number;
+    sumOcc: number;
+    sumBaseline: number;
+    sumIndex: number;
+    disagreements: number;
+    titles: Set<string>;
+  }>();
+
+  const scheduleAgg = new Map<string, {
+    movieTitle: string;
+    building: string;
+    slot: string;
+    screenings: number;
+    sumOcc: number;
+    sumIndex: number;
+  }>();
+
+  let totalIndex = 0;
+  let totalCount = 0;
+  let underperformingCount = 0;
+
+  for (const row of validRows) {
+    const occupancy = clamp01((row.ticketsSold || 0) / (row.capacity || 1));
+    const slotKey = slotKeyForScreening(row);
+    const baselineRaw = slotTotals.get(slotKey);
+    const baseline = baselineRaw && baselineRaw.count > 0 ? baselineRaw.sum / baselineRaw.count : 0;
+    const index = baseline > 0 ? occupancy / baseline : 1;
+
+    totalIndex += index;
+    totalCount += 1;
+    if (index < 0.8) underperformingCount += 1;
+
+    const building = row.auditorium || "Unknown";
+    const buildingRow = buildingAgg.get(building) || {
+      screenings: 0,
+      sumOcc: 0,
+      sumBaseline: 0,
+      sumIndex: 0,
+      disagreements: 0,
+      titles: new Set<string>(),
+    };
+    buildingRow.screenings += 1;
+    buildingRow.sumOcc += occupancy;
+    buildingRow.sumBaseline += baseline;
+    buildingRow.sumIndex += index;
+    if (index < 0.8) buildingRow.disagreements += 1;
+    buildingRow.titles.add(row.movieTitle);
+    buildingAgg.set(building, buildingRow);
+
+    const scheduleKey = `${row.movieTitle}|${building}|${row.startTime}`;
+    const scheduleRow = scheduleAgg.get(scheduleKey) || {
+      movieTitle: row.movieTitle,
+      building,
+      slot: row.startTime || "Unknown",
+      screenings: 0,
+      sumOcc: 0,
+      sumIndex: 0,
+    };
+    scheduleRow.screenings += 1;
+    scheduleRow.sumOcc += occupancy;
+    scheduleRow.sumIndex += index;
+    scheduleAgg.set(scheduleKey, scheduleRow);
+  }
+
+  const buildings: BuildingOccupancyInsight[] = Array.from(buildingAgg.entries())
+    .map(([building, agg]) => ({
+      building,
+      screenings: agg.screenings,
+      titles: agg.titles.size,
+      avgOccupancy: agg.sumOcc / Math.max(agg.screenings, 1),
+      baselineOccupancy: agg.sumBaseline / Math.max(agg.screenings, 1),
+      occupancyIndex: agg.sumIndex / Math.max(agg.screenings, 1),
+      disagreementCount: agg.disagreements,
+    }))
+    .sort((a, b) => b.occupancyIndex - a.occupancyIndex);
+
+  const disagreements: ScheduleDisagreement[] = Array.from(scheduleAgg.values())
+    .filter((row) => row.screenings >= 2)
+    .map((row) => {
+      const avgIndex = row.sumIndex / Math.max(row.screenings, 1);
+      const signal: ScheduleDisagreement["signal"] = avgIndex < 0.8 ? "underperforming" : "strong";
+      return {
+        movieTitle: row.movieTitle,
+        building: row.building,
+        slot: row.slot,
+        screenings: row.screenings,
+        avgOccupancy: row.sumOcc / Math.max(row.screenings, 1),
+        occupancyIndex: avgIndex,
+        signal,
+      };
+    })
+    .sort((a, b) => a.occupancyIndex - b.occupancyIndex)
+    .slice(0, 10);
+
+  return {
+    overallAvgIndex: totalIndex / Math.max(totalCount, 1),
+    underperformingRate: underperformingCount / Math.max(totalCount, 1),
+    buildings,
+    disagreements,
+  };
+}
 
 function presetPeriod(preset: string) {
   const today = new Date();
@@ -26,8 +440,13 @@ function presetPeriod(preset: string) {
   return { startDate: dateString(start), endDate };
 }
 
-export default function ReelSuccessSalesWorkspace({ theaterKey, theaterName, view }: {
-  theaterKey: string; theaterName: string; view: SalesView;
+export default function ReelSuccessSalesWorkspace({ theaterKey, theaterName, theaterCityState, theaterZipCode, view, onNavigateToImports }: {
+  theaterKey: string;
+  theaterName: string;
+  theaterCityState?: string;
+  theaterZipCode?: string;
+  view: SalesView;
+  onNavigateToImports: () => void;
 }) {
   const [period, setPeriod] = useState(() => presetPeriod("30"));
   const [preset, setPreset] = useState("30");
@@ -38,6 +457,18 @@ export default function ReelSuccessSalesWorkspace({ theaterKey, theaterName, vie
   const [revision, setRevision] = useState(0);
   const [compared, setCompared] = useState<string[]>([]);
   const [selectedMovieId, setSelectedMovieId] = useState("");
+  const [audienceTab, setAudienceTab] = useState<AudienceTab>("current");
+  const [audienceData, setAudienceData] = useState<AudienceProfilePayload | null>(null);
+  const [censusCurrent, setCensusCurrent] = useState<CensusAudienceProfile | null>(null);
+  const [censusLoading, setCensusLoading] = useState(false);
+  const [censusError, setCensusError] = useState("");
+  const [lookupZipCode, setLookupZipCode] = useState<string | null>(null);
+  const [zipLookupLoading, setZipLookupLoading] = useState(false);
+  const [zipLookupAttempt, setZipLookupAttempt] = useState(0);
+  const [audienceError, setAudienceError] = useState("");
+  const [audienceNotice, setAudienceNotice] = useState("");
+  const audienceFileInputRef = useRef<HTMLInputElement | null>(null);
+  const censusZipCode = lookupZipCode;
 
   useEffect(() => {
     if (view === "imports") return;
@@ -58,6 +489,137 @@ export default function ReelSuccessSalesWorkspace({ theaterKey, theaterName, vie
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [theaterKey, period, filters, revision, view]);
+
+  useEffect(() => {
+    setAudienceError("");
+    setAudienceNotice("");
+    if (typeof window === "undefined") return;
+    try {
+      const raw = window.localStorage.getItem(`${audienceStoragePrefix}${theaterKey}`);
+      if (!raw) {
+        setAudienceData(null);
+        return;
+      }
+      const parsed = JSON.parse(raw) as AudienceProfilePayload;
+      if (!parsed || !parsed.current || !parsed.served || !parsed.unserved) {
+        setAudienceData(null);
+        return;
+      }
+      setAudienceData(parsed);
+    } catch (error) {
+      console.error("Could not read audience profile data:", error);
+      setAudienceData(null);
+    }
+  }, [theaterKey]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (view !== "overview") {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setLookupZipCode(null);
+    setZipLookupLoading(true);
+    lookupTheaterZipCode(theaterKey, theaterName, theaterCityState)
+      .then((zip) => {
+        if (!cancelled) {
+          setLookupZipCode(zip);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLookupZipCode(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setZipLookupLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [theaterKey, theaterName, theaterCityState, view, zipLookupAttempt]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setCensusError("");
+    const cityState = parseCityState(theaterCityState);
+
+    // Always wait for ZIP resolution to finish first so we do not run city
+    // fallback prematurely and flash avoidable city errors.
+    if (zipLookupLoading) {
+      setCensusLoading(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!censusZipCode && (!cityState.city || !cityState.stateAbbr)) {
+      setCensusCurrent(null);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setCensusLoading(true);
+    const censusPromise = censusZipCode
+      ? fetchCurrentDemographicsFromCensus(censusZipCode)
+      : fetchCurrentDemographicsFromCity(cityState.city, cityState.stateAbbr);
+
+    censusPromise
+      .then((result) => {
+        if (!cancelled) {
+          setCensusCurrent(result);
+        }
+      })
+      .catch((cause) => {
+        if (!cancelled) {
+          setCensusCurrent(null);
+          setCensusError(String(cause?.message || "Could not load Census demographics."));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCensusLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [censusZipCode, theaterCityState]);
+
+  const audienceIsStale = useMemo(() => {
+    if (!audienceData?.updatedAt) return false;
+    const updatedAtMs = Date.parse(audienceData.updatedAt);
+    if (!Number.isFinite(updatedAtMs)) return false;
+    return Date.now() - updatedAtMs > audienceStaleMs;
+  }, [audienceData]);
+
+  const activeAudienceBreakdown = useMemo(() => {
+    if (audienceTab === "current") return censusCurrent?.breakdown || audienceData?.current || null;
+    if (!audienceData) return null;
+    if (audienceTab === "served") return audienceData.served;
+    if (audienceTab === "unserved") return audienceData.unserved;
+    return censusCurrent?.breakdown || audienceData.current;
+  }, [audienceData, audienceTab, censusCurrent]);
+
+  async function handleAudienceFilePicked(file: File | null) {
+    if (!file) return;
+    setAudienceError("");
+    setAudienceNotice("");
+    try {
+      const text = await file.text();
+      const rows = parseAudienceCsv(text);
+      const payload = buildAudiencePayload(rows, file.name);
+      setAudienceData(payload);
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(`${audienceStoragePrefix}${theaterKey}`, JSON.stringify(payload));
+      }
+      setAudienceNotice(`Audience profile updated from ${file.name}.`);
+    } catch (error: any) {
+      setAudienceError(String(error?.message || "Could not parse this file."));
+    }
+  }
 
   function exportReport() {
     if (!data) return;
@@ -89,77 +651,233 @@ export default function ReelSuccessSalesWorkspace({ theaterKey, theaterName, vie
 
   const selectedMovie = data?.movies.find(movie => movie.movieId === selectedMovieId);
   const movies = data?.movies || [];
+  const hasSelectedPeriodData = Boolean(data && Array.isArray(data.screenings) && data.screenings.length > 0);
   const sorted = [...movies].filter(movie => movie.averageTickets !== null)
     .sort((a, b) => (b.averageTickets || 0) - (a.averageTickets || 0));
-
   return (
     <div className="min-w-0 space-y-6">
-      <section className={cardClass}>
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div>
-            <h2 className="font-display text-2xl font-semibold text-ink">{view === "overview" ? "Theater overview" : "Movie performance"}</h2>
-            <p className="mt-2 text-sm text-ink-soft">Actual reported sales. Votes, reservations, and complimentary tickets are not paid admissions.</p>
+
+
+      {view === "overview" && (
+        <section className="min-w-0">
+          <div className="rounded-2xl border border-line bg-cream-soft p-4 sm:p-5">
+            <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="font-display text-2xl font-semibold text-ink">My audience</h2>
+                <p className="mt-1 text-sm text-ink-soft">Age, ethnicity, and gender distributions by current, served, and unserved populations.</p>
+              </div>
+              <button
+                type="button"
+                onClick={onNavigateToImports}
+                className="rounded-full bg-violet-400 px-4 py-2 text-sm font-semibold text-slate-950 transition-colors hover:bg-violet-300"
+              >
+                Upload past box office data
+              </button>
+              <input
+                ref={audienceFileInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                className="hidden"
+                onChange={(event) => {
+                  const picked = event.target.files?.[0] || null;
+                  void handleAudienceFilePicked(picked);
+                  event.currentTarget.value = "";
+                }}
+              />
+            </div>
+
+            <div className="space-y-2">
+              {audienceData && (
+                <p className="text-xs text-ink-soft">
+                  Source: {audienceData.sourceFileName} • Updated {formatAgeDays(audienceData.updatedAt)}
+                </p>
+              )}
+
+              {audienceTab === "current" && zipLookupLoading && (
+                <p className="text-xs text-ink-soft">Resolving theater ZIP from location...</p>
+              )}
+
+              {audienceTab === "current" && !zipLookupLoading && lookupZipCode && (
+                <p className="text-xs text-ink-soft">Current demographics source: U.S. Census ACS 2022 ({censusCurrent?.geographyLabel || `ZIP ${lookupZipCode}`}){censusCurrent ? ` • Updated ${formatAgeDays(censusCurrent.fetchedAt)}` : ""}</p>
+              )}
+
+              {audienceTab === "current" && !zipLookupLoading && !censusLoading && !lookupZipCode && !censusCurrent && (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-300/40 bg-amber-50/80 px-3 py-2 text-xs text-amber-900">
+                  <span>Could not resolve theater ZIP automatically and city-level fallback was unavailable. Retry lookup.</span>
+                  <button
+                    type="button"
+                    onClick={() => setZipLookupAttempt((count) => count + 1)}
+                    className="rounded-full border border-amber-500/40 bg-white/70 px-2.5 py-1 font-semibold text-amber-900 hover:bg-white"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {audienceTab === "current" && !zipLookupLoading && !lookupZipCode && censusCurrent?.geographyType === "city" && (
+                <div className="rounded-xl border border-line bg-cream px-3 py-2 text-xs text-ink-soft">
+                  City demographics: using city-level Census data for {censusCurrent.geographyLabel}.
+                </div>
+              )}
+
+              {audienceTab === "current" && censusLoading && (
+                <p className="text-xs text-ink-soft">Loading current demographics from Census API...</p>
+              )}
+
+              {audienceTab === "current" && censusError && (
+                <p className="text-xs text-red-600">{censusError}</p>
+              )}
+            </div>
+
+            {audienceIsStale && audienceData && (
+              <div className="mt-3 rounded-xl border border-amber-300/40 bg-amber-50/80 px-3 py-2 text-sm text-amber-900">
+                This audience dataset is not up to date. Upload more recent theater past box office data to improve targeting.
+              </div>
+            )}
+
+            {audienceNotice && <p className="mt-3 text-xs text-emerald-700">{audienceNotice}</p>}
+            {audienceError && <p className="mt-3 text-xs text-red-600">{audienceError}</p>}
           </div>
-          <button type="button" disabled={!data || loading || !movies.length} onClick={exportReport} className={buttonClass}>Export {compared.length ? "comparison" : "report"} CSV</button>
-        </div>
-        <div className="mt-5 flex flex-wrap items-end gap-3">
-          <label className="flex flex-col gap-1 text-xs text-ink-soft">Period
-            <select className={inputClass} value={preset} onChange={event => {
-              setPreset(event.target.value);
-              if (event.target.value !== "custom") setPeriod(presetPeriod(event.target.value));
-            }}>
-              <option value="1">Today (UTC)</option><option value="7">Last 7 days</option>
-              <option value="30">Last 30 days</option><option value="90">Last 90 days</option>
-              <option value="12months">Last 12 months</option><option value="custom">Custom dates</option>
-            </select>
-          </label>
-          <label className="flex min-w-0 flex-col gap-1 text-xs text-ink-soft">Start date
-            <input type="date" className={inputClass} value={period.startDate} onChange={event => { setPreset("custom"); setPeriod({ ...period, startDate: event.target.value }); }} />
-          </label>
-          <label className="flex min-w-0 flex-col gap-1 text-xs text-ink-soft">End date
-            <input type="date" className={inputClass} value={period.endDate} onChange={event => { setPreset("custom"); setPeriod({ ...period, endDate: event.target.value }); }} />
-          </label>
-          <button type="button" disabled={loading} onClick={() => setRevision(value => value + 1)} className="rounded-full border border-line px-4 py-2.5 text-sm text-ink">Refresh</button>
-        </div>
-        <p className="mt-4 text-xs text-ink-soft">Latest confirmed import: {data?.lastImportedAt ? new Date(data.lastImportedAt).toLocaleString() : "No confirmed import reported"}. Preset boundaries use UTC; screening dates retain the source theater's calendar date.</p>
-      </section>
+
+          <div className="mt-5">
+            <div className="mb-5 flex flex-wrap gap-2">
+              {([
+                ["current", "Current demographics"],
+                ["served", "Served people"],
+                ["unserved", "Unserved people"],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setAudienceTab(key)}
+                  className={`rounded-full px-4 py-2 text-xs font-semibold transition-colors ${
+                    audienceTab === key
+                      ? "bg-slate-950 text-white"
+                      : "border border-line bg-cream text-ink-soft hover:text-ink"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {!activeAudienceBreakdown ? (
+              <div className="rounded-2xl border border-dashed border-line bg-cream p-6 text-center">
+                {audienceTab === "current" ? (
+                  <>
+                    <p className="text-sm font-medium text-ink">Current demographics are unavailable for this theater right now.</p>
+                    <p className="mt-1 text-xs text-ink-soft">We could not resolve a ZIP from this theater location yet.</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-sm font-medium text-ink">To access this, you must upload your past box office success data here.</p>
+                    <p className="mt-1 text-xs text-ink-soft">Use the Uploads tab to import screening-level theater box office CSV files. The longer the history, the better the served/unserved insights.</p>
+                    <button
+                      type="button"
+                      onClick={onNavigateToImports}
+                      className="mt-4 rounded-full bg-violet-400 px-4 py-2 text-sm font-semibold text-slate-950 transition-colors hover:bg-violet-300"
+                    >
+                      Upload past box office CSV
+                    </button>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+                <DemographicChartCard title="Age breakdown" rows={normalizeForChart(activeAudienceBreakdown.age)} accent="from-cyan-400 to-blue-500" />
+                <DemographicChartCard title="Ethnicity breakdown" rows={normalizeForChart(activeAudienceBreakdown.ethnicity)} accent="from-amber-400 to-orange-500" />
+                <DemographicChartCard title="Gender breakdown" rows={normalizeForChart(activeAudienceBreakdown.gender)} accent="from-fuchsia-400 to-violet-500" />
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {loading && <p role="status" className={cardClass}>Loading authorized theater sales...</p>}
       {error && <p role="alert" className={`${cardClass} text-red-300`}>{error}</p>}
       {data && !loading && (
         <>
-          {data.warnings.length > 0 && <section className={`${cardClass} border-orange-300/30`} aria-label="Data quality">
-            <h3 className="font-semibold text-orange-200">Data coverage and limitations</h3>
-            <ul className="mt-2 list-inside list-disc space-y-1 text-sm text-ink-soft">{data.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>
-          </section>}
           {view === "performance" && <section className={cardClass}>
-            <h3 className="font-display text-lg text-ink">Compare like-for-like programming</h3>
-            <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <FilterSelect label="Genre" value={filters.genre || ""} options={data.filterOptions.genres} onChange={genre => setFilters({ ...filters, genre: genre || undefined })} />
-              <FilterSelect label="Release year" value={String(filters.releaseYear || "")} options={data.filterOptions.releaseYears.map(String)} onChange={year => setFilters({ ...filters, releaseYear: year ? Number(year) : undefined })} />
-              <FilterSelect label="Decade" value={String(filters.decade || "")} options={[...new Set(data.filterOptions.releaseYears.map(year => String(Math.floor(year / 10) * 10)))]} onChange={decade => setFilters({ ...filters, decade: decade ? Number(decade) : undefined })} />
-              <FilterSelect label="Screening type" value={filters.screeningType || ""} options={data.filterOptions.screeningTypes} onChange={screeningType => setFilters({ ...filters, screeningType: screeningType || undefined })} />
-              <label className="flex flex-col gap-1 text-xs text-ink-soft">Weekday
-                <select className={inputClass} value={filters.weekday === undefined ? "" : filters.weekday} onChange={event => setFilters({ ...filters, weekday: event.target.value ? Number(event.target.value) : undefined })}>
-                  <option value="">All weekdays</option>{["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map((day, index) => <option key={day} value={index}>{day}</option>)}
-                </select>
-              </label>
-              <FilterSelect label="Start time" value={filters.startTime || ""} options={data.filterOptions.startTimes} onChange={startTime => setFilters({ ...filters, startTime: startTime || undefined })} />
-              <button type="button" className="self-end rounded-full border border-line px-4 py-2.5 text-sm text-ink" onClick={() => setFilters({})}>Clear filters</button>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="font-display text-lg text-ink">Time period</h3>
+              <button type="button" disabled={loading} onClick={() => setRevision(value => value + 1)} className="rounded-md border border-line px-4 py-2 text-sm font-semibold text-ink transition-colors hover:border-ink/40">Refresh</button>
             </div>
-            <p className="mt-3 text-xs text-ink-soft">Filters recalculate metrics from matching screenings, not just movie titles. Missing genre or release-year data is excluded by those filters.</p>
+            <div className="mt-4 flex flex-wrap gap-2">
+              {([
+                ["1", "Today"],
+                ["7", "7D"],
+                ["30", "30D"],
+                ["90", "90D"],
+                ["12months", "12M"],
+                ["custom", "Custom"],
+              ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => {
+                    setPreset(value);
+                    if (value !== "custom") {
+                      setPeriod(presetPeriod(value));
+                    }
+                  }}
+                  className={`min-w-[88px] rounded-md border px-4 py-2.5 text-xs font-semibold uppercase tracking-wide transition-colors ${
+                    preset === value
+                      ? "border-slate-900 bg-slate-900 text-white shadow-[inset_0_-2px_0_rgba(255,255,255,0.12)]"
+                      : "border-line bg-cream text-ink-soft hover:border-ink/35 hover:text-ink"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {preset === "custom" && (
+              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="flex min-w-0 flex-col gap-1 text-xs text-ink-soft">Start date
+                  <input
+                    type="date"
+                    className={inputClass}
+                    value={period.startDate}
+                    onChange={event => setPeriod({ ...period, startDate: event.target.value })}
+                  />
+                </label>
+                <label className="flex min-w-0 flex-col gap-1 text-xs text-ink-soft">End date
+                  <input
+                    type="date"
+                    className={inputClass}
+                    value={period.endDate}
+                    onChange={event => setPeriod({ ...period, endDate: event.target.value })}
+                  />
+                </label>
+              </div>
+            )}
+            <p className="mt-3 text-xs text-ink-soft">Showing data from {period.startDate} to {period.endDate}.</p>
+            {!hasSelectedPeriodData && (
+              <div className="mt-4 rounded-xl border border-line bg-cream p-4">
+                <h3 className="font-display text-xl text-ink">Movie comparison</h3>
+                <p className="mt-2 text-sm text-ink-soft">Screening-level past box office data must be uploaded in Uploads for this selected time period before Movie comparison can be shown.</p>
+                <button
+                  type="button"
+                  onClick={onNavigateToImports}
+                  className="mt-3 rounded-md bg-violet-400 px-4 py-2 text-sm font-semibold text-slate-950 transition-colors hover:bg-violet-300"
+                >
+                  Go to Uploads
+                </button>
+              </div>
+            )}
           </section>}
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <Metric label="Paid admissions" value={number(data.summary.paidAdmissions)} definition="Reported paid tickets, excluding complimentary admissions." coverage={`${data.coverage.paidAdmissions} / ${data.summary.screenings} screenings reported`} />
-            <Metric label="Gross ticket revenue" value={money(data.summary.grossRevenueCents)} definition="Reported ticket revenue, before deductions. Not net profit or concessions." coverage={`${data.coverage.revenue} / ${data.summary.screenings} screenings reported`} />
-            <Metric label="Paid tickets per screening" value={number(data.summary.averageTickets, 1)} definition="Average over screenings with paid-ticket counts, including reported zero sales." coverage={`${data.summary.screenings} screenings in this period`} />
-            <Metric label="Average paid occupancy" value={percent(data.summary.averageOccupancy)} definition="Paid admissions relative to reported auditorium capacity; complimentary tickets excluded." coverage={`${data.screenings.filter(record => record.ticketsSold !== null && record.capacity !== null && record.capacity > 0).length} / ${data.summary.screenings} screenings have paid counts and usable capacity`} />
+            <Metric label="Paid admissions" value={number(data.summary.paidAdmissions)} coverage={`${data.coverage.paidAdmissions} / ${data.summary.screenings} screenings reported`} />
+            <Metric label="Gross ticket revenue" value={money(data.summary.grossRevenueCents)} coverage={`${data.coverage.revenue} / ${data.summary.screenings} screenings reported`} />
+            <Metric label="Paid tickets per screening" value={number(data.summary.averageTickets, 1)} coverage={`${data.summary.screenings} screenings in this period`} />
+            <Metric label="Average paid occupancy" value={percent(data.summary.averageOccupancy)} coverage={`${data.screenings.filter(record => record.ticketsSold !== null && record.capacity !== null && record.capacity > 0).length} / ${data.summary.screenings} screenings have paid counts and usable capacity`} />
           </div>
-          {!data.summary.screenings ? <section className={cardClass}>
-            <h3 className="font-display text-xl text-ink">No confirmed sales in this period</h3>
-            <p className="mt-2 text-sm text-ink-soft">Use Data & Imports to upload screening-level sales, or choose another period. Missing records are not zero sales.</p>
-          </section> : <>
-            {view === "overview" && (
+          {view === "overview" && (
+            !hasSelectedPeriodData ? (
+              <section className={cardClass}>
+                <h3 className="font-display text-xl text-ink">Overview insights require theater sales data</h3>
+                <p className="mt-2 text-sm text-ink-soft">Upload screening-level past box office data in Uploads. Once data is imported, trend and highlights will appear here for the selected time period.</p>
+              </section>
+            ) : (
               <>
                 <SalesTrend trend={data.trend} period={data.period} />
                 <div className="grid gap-5 lg:grid-cols-2">
@@ -168,7 +886,9 @@ export default function ReelSuccessSalesWorkspace({ theaterKey, theaterName, vie
                 </div>
                 <p className="text-xs leading-relaxed text-ink-soft">These are descriptive averages, not judgments of programming quality. Different capacities, ticket prices, and time slots can change results. Inspect source screenings, data coverage, and baseline evidence before comparing films. The performance index is withheld unless all targets have sufficient matched comparables.</p>
               </>
-            )}
+            )
+          )}
+          {view !== "performance" && hasSelectedPeriodData && <>
             <section className={cardClass}>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h3 className="font-display text-xl text-ink">Movie comparison</h3>
@@ -185,13 +905,6 @@ export default function ReelSuccessSalesWorkspace({ theaterKey, theaterName, vie
             </section>
             {selectedMovie && <MovieEvidence movie={selectedMovie} data={data} onClose={() => setSelectedMovieId("")} />}
           </>}
-          <section className={cardClass}>
-            <h3 className="font-display text-lg text-ink">Metric definitions and fair comparisons</h3>
-            <dl className="mt-3 space-y-3 text-sm">{Object.entries(data.definitions).map(([metric, definition]) => <div key={metric}>
-              <dt className="font-semibold text-ink">{metric}</dt><dd className="mt-1 text-ink-soft">{definition}</dd>
-            </div>)}</dl>
-            <p className="mt-4 text-sm leading-relaxed text-ink-soft">{data.methodology}</p>
-          </section>
           {view === "overview" && <section className={cardClass}>
             <h3 className="font-display text-lg text-ink">What this release does not infer</h3>
             <p className="mt-2 text-sm leading-relaxed text-ink-soft">Upcoming demand, presale pacing, actual attendance, validated forecasts, and programming recommendations are not available from these historical sales imports. They will require separate source data and validation. Nothing here automatically schedules a film.</p>
@@ -209,10 +922,48 @@ function FilterSelect({ label, value, options, onChange }: { label: string; valu
     </select>
   </label>;
 }
-function Metric({ label, value, definition, coverage }: { label: string; value: string; definition: string; coverage: string }) {
+
+function DemographicChartCard({
+  title,
+  rows,
+  accent,
+}: {
+  title: string;
+  rows: Array<{ label: string; count: number; percent: number }>;
+  accent: string;
+}) {
+  return (
+    <article className="rounded-2xl border border-line bg-cream p-4">
+      <h4 className="text-sm font-semibold text-ink">{title}</h4>
+      {!rows.length ? (
+        <p className="mt-3 text-xs text-ink-soft">No data in this dimension yet.</p>
+      ) : (
+        <ul className="mt-3 space-y-3">
+          {rows.map((row) => (
+            <li key={row.label}>
+              <div className="mb-1 flex items-center justify-between gap-2 text-xs">
+                <span className="truncate text-ink-soft">{row.label}</span>
+                <span className="shrink-0 font-semibold text-ink">{row.percent.toFixed(1)}% ({row.count.toLocaleString()})</span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-white">
+                <div
+                  className={`h-full rounded-full bg-gradient-to-r ${accent}`}
+                  style={{ width: `${Math.max(3, row.percent)}%` }}
+                />
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </article>
+  );
+}
+
+function Metric({ label, value, coverage, definition }: { label: string; value: string; coverage: string; definition?: string }) {
   return <section className={cardClass}>
     <h3 className="text-sm font-medium text-ink-soft">{label}</h3><p className="mt-3 text-2xl font-semibold text-ink">{value}</p>
-    <p className="mt-2 text-xs leading-relaxed text-ink-soft">{definition}</p><p className="mt-3 text-xs text-orange-200">{coverage}</p>
+    {definition ? <p className="mt-2 text-xs leading-relaxed text-ink-soft">{definition}</p> : null}
+    <p className="mt-3 text-xs text-orange-200">{coverage}</p>
   </section>;
 }
 function MovieHighlights({ title, movies, onSelect }: { title: string; movies: MovieMetrics[]; onSelect: (id: string) => void }) {

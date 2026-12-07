@@ -1,0 +1,10 @@
+business_date,show_start_local,film_title,auditorium,seats_available,tickets_sold,gross_usd,avg_ticket_usd
+2026-10-02,19:30,Anora,1,220,162,2673.00,16.50
+2026-10-09,19:30,The Brutalist,1,220,148,2516.00,17.00
+2026-10-16,19:30,Sing Sing,1,220,137,2260.50,16.50
+2026-10-23,19:30,The Seed of the Sacred Fig,1,220,126,2079.00,16.50
+2026-10-30,19:30,All We Imagine as Light,1,220,119,1963.50,16.50
+2026-11-06,19:30,The Matrix,1,220,174,2697.00,15.50
+2026-11-13,19:30,Mulholland Drive,1,220,151,2340.50,15.50
+2026-11-20,19:30,Spirited Away,1,220,183,2836.50,15.50
+2026-11-27,19:30,Do the Right Thing,1,220,167,2588.50,15.50

@@ -908,7 +908,9 @@ function screeningKey(record) {
 }
 
 function analyticsWarnings(records, coverage, pairedCount) {
-  if (!records.length) return ["No confirmed screenings match this period and filter selection."];
+  if (!records.length) {
+    return ["This feature needs uploaded screening-level past box office data for the selected period and filters."];
+  }
   const warnings = [];
   if (coverage.paidAdmissions < records.length || coverage.revenue < records.length
     || coverage.capacity < records.length || pairedCount < records.length) {

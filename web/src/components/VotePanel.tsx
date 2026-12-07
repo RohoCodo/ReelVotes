@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { collection, doc, getDocs, limit, onSnapshot, query, where } from "firebase/firestore";
 import { db, getVoteStatus, submitVote } from "../lib/firebase";
+import { trackVoteEvent } from "../lib/analytics";
 import { getMovieMetadataByTitle, type MovieMetadata } from "../lib/tmdb";
 import { withTimeout } from "../lib/withTimeout";
 import { REELVOTES_EVENTS } from "../lib/events-config";
@@ -530,6 +531,13 @@ export default function VotePanel() {
       const submittedTitles: string[] = Array.isArray(result.movieTitles) ? result.movieTitles : selectedTitles;
       await refreshMovies();
       turnstile.reset();
+      trackVoteEvent({
+        voteType: "showtime",
+        eventId,
+        screeningLabel: eventDoc?.screeningLabel,
+        movieTitle: submittedTitles[0] || "",
+        movieTitles: submittedTitles,
+      });
       setConfirmation({
         titles: submittedTitles,
         subtitle: "Thanks for voting! Help your movie win by sharing this vote with friends.",

@@ -84,5 +84,13 @@ service cloud.firestore {
     match /theaterUsers/{email} {
       allow read, write: if false;
     }
+
+    match /userProfiles/{userId} {
+      allow read, write: if signedIn() && request.auth.uid == userId;
+
+      match /bookmarks/{campaignId} {
+        allow read, write: if signedIn() && request.auth.uid == userId;
+      }
+    }
   }
 }

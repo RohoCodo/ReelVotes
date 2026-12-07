@@ -107,7 +107,7 @@ function classifyCandidateMovieTitle(line) {
   if (/^(W|CW|TR|ND|NE|NP|TC|N\/A|NA)$/i.test(t)) return { ok: false, reason: "column_or_code_token", keepWaiting: true };
   if (/^[-–—]$/.test(t)) return { ok: false, reason: "dash_token", keepWaiting: true };
   if (/^[-+]?\d{1,4}%$/.test(t)) return { ok: false, reason: "percent_token", keepWaiting: true };
-  if (/\b(copyright|comscore)\b/i.test(t)) return { ok: false, reason: "copyright_footer", keepWaiting: true };
+  if (/\bcopyright\b/i.test(t)) return { ok: false, reason: "copyright_footer", keepWaiting: true };
   if (/\b(gross|adms|screen|avg|change|weekend)\b/i.test(t) && t.length < 40 && t === t.toUpperCase()) {
     return { ok: false, reason: "table_header_token", keepWaiting: true };
   }
@@ -344,7 +344,7 @@ function main() {
     { name: "percent_like", test: (t) => /^[-+]?\d{1,4}%$/.test(t) },
     { name: "single_letter", test: (t) => /^[A-Za-z]$/.test(t) },
     { name: "column_tokens", test: (t) => /^(W|CW|TR|ND|NE|NP|TC|N\/A|NA)$/i.test(t) },
-    { name: "copyright_like", test: (t) => /\b(copyright|comscore)\b/i.test(t) },
+    { name: "copyright_like", test: (t) => /\bcopyright\b/i.test(t) },
     { name: "city_state_like", test: (t) => /^[A-Za-z .'/&-]+,\s*[A-Z]{2}$/.test(t) },
   ];
 

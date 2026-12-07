@@ -30,7 +30,7 @@ const {
         j.async = true;
         j.src = "https://www.googletagmanager.com/gtm.js?id=" + i + dl;
         f.parentNode.insertBefore(j, f);
-      })(window, document, "script", "dataLayer", "GTM-MXXR4PXT");
+      })(window, document, "script", "dataLayer", "GTM-NZ979DLK");
     </script>
     <!-- End Google Tag Manager -->
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -41,6 +41,7 @@ const {
     <link rel="apple-touch-icon" href="/icon.png" sizes="180x180" />
     <meta name="generator" content={Astro.generator} />
     <meta name="description" content={description} />
+    <slot name="head" />
     <title>{title} · ReelVotes</title>
     <ClientRouter />
   </head>
@@ -48,7 +49,7 @@ const {
     <!-- Google Tag Manager (noscript) -->
     <noscript
       ><iframe
-        src="https://www.googletagmanager.com/ns.html?id=GTM-MXXR4PXT"
+        src="https://www.googletagmanager.com/ns.html?id=GTM-NZ979DLK"
         height="0"
         width="0"
         style="display:none;visibility:hidden"></iframe></noscript
@@ -72,12 +73,15 @@ const {
     <Footer />
 
     <script>
+      import { captureAttributionFromLocation } from "../lib/analytics";
+
       // GTM's own gtm.js event covers the very first (hard) page load, but
       // <ClientRouter/> swaps the DOM for every later navigation without a
       // full reload — GTM would never see those as pageviews otherwise. Push
       // a virtual pageview for every load after the first.
       let isFirstLoad = true;
       document.addEventListener("astro:page-load", () => {
+        captureAttributionFromLocation();
         if (isFirstLoad) {
           isFirstLoad = false;
         } else {

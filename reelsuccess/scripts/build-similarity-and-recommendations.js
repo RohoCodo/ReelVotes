@@ -262,8 +262,6 @@ function isLikelyBadMovieTitle(title) {
   if (/\bCounty\b/i.test(t)) return true;
   if (/^[A-Za-z .'-]+\s+-\s+[A-Za-z .'-]+$/.test(t)) return true;
   if (/\bcopyright\b/i.test(t)) return true;
-  if (/\bcomscore\b/i.test(t)) return true;
-  if (/^\s*\d{4}\s+comscore\b/i.test(t)) return true;
   return false;
 }
 

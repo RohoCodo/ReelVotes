@@ -1,0 +1,48 @@
+---
+const links = [
+  {
+    href: "/for-theaters",
+    label: "Overview",
+    description: "ReelVotes theater partnership overview",
+  },
+  {
+    href: "/theater-registration",
+    label: "Partner Setup",
+    description: "General theater sign-up and onboarding",
+  },
+  {
+    href: "/reelsuccess",
+    label: "ReelSuccess",
+    description: "Sign-up verification, uploads, and Theater Fit searches",
+  },
+];
+
+const currentPath = Astro.url.pathname.replace(/\/$/, "") || "/";
+---
+
+<nav aria-label="Theater and programming" class="p-1">
+  <ul class="flex flex-wrap gap-2 border-b border-line pb-2">
+    {links.map((link) => {
+      const linkPath = link.href.replace(/\/$/, "") || "/";
+      const isActive = currentPath === linkPath;
+      const isReelSuccess = linkPath === "/reelsuccess";
+      return (
+        <li>
+          <a
+            href={link.href}
+            aria-current={isActive ? "page" : undefined}
+            class:list={[
+              "inline-flex items-center rounded-full px-4 py-2 text-sm font-semibold transition-colors",
+              isActive
+                ? (isReelSuccess ? "bg-violet-400 text-slate-950" : "bg-marquee text-white")
+                : "text-ink-soft hover:bg-cream hover:text-marquee",
+            ]}
+          >
+            {link.label}
+            <span class="sr-only">{link.description}</span>
+          </a>
+        </li>
+      );
+    })}
+  </ul>
+</nav>

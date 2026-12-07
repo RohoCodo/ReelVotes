@@ -1,0 +1,28 @@
+---
+import Layout from "../../layouts/Layout.astro";
+import CampaignBattlePage from "../../components/CampaignBattlePage";
+
+const pageUrl = new URL(Astro.request.url);
+const pathParts = pageUrl.pathname.split("/").filter(Boolean);
+const slug = pathParts.length >= 2 ? pathParts[1] : "";
+const title = slug
+  ? `Movie Battle: ${slug.replace(/-/g, " ")}`
+  : "Movie Battle";
+const ogImageUrl = `https://us-central1-reelconvo.cloudfunctions.net/apiOgCampaign?slug=${encodeURIComponent(slug)}`;
+---
+
+<Layout title={title} description="Vote in the movie battle and share with your squad.">
+  <Fragment slot="head">
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={`🔥 ${title}`} />
+    <meta property="og:description" content="Cast your vote to help choose what screens next. Winning side unlocks group perks." />
+    <meta property="og:image" content={ogImageUrl} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+  </Fragment>
+
+  <section class="mx-auto max-w-6xl px-5 py-14 sm:px-8 sm:py-20">
+    <CampaignBattlePage client:load />
+  </section>
+</Layout>

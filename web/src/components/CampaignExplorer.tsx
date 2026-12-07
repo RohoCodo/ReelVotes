@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type UIEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type TouchEvent as ReactTouchEvent, type UIEvent } from "react";
 import { createPortal } from "react-dom";
 import type { User } from "firebase/auth";
 import { collection, deleteDoc, doc, onSnapshot, setDoc } from "firebase/firestore";
@@ -6,7 +6,17 @@ import { DayPicker, type DateRange } from "react-day-picker";
 import "react-day-picker/dist/style.css";
 import { getCampaignSummaries, rankCampaignChoices, type CampaignSummary } from "../lib/campaigns";
 import { calculateInterestThreshold } from "../lib/campaign-policy";
-import { adminGetCampaignAvailability, adminSetCampaignStatus, createReservationSetup, submitScreeningAvailability, updateCampaignMovies, upsertCampaignMovieVote, upsertCampaignSupport } from "../lib/firebase";
+import {
+  adminGetCampaignAvailability,
+  adminSetCampaignStatus,
+  createReservationSetup,
+  getPostVoteExperimentMetrics,
+  logPostVoteExperimentEvent,
+  submitScreeningAvailability,
+  updateCampaignMovies,
+  upsertCampaignMovieVote,
+  upsertCampaignSupport,
+} from "../lib/firebase";
 import { db } from "../lib/firebase";
 import ReservePaymentModal from "./ReservePaymentModal";
 import ScreeningAvailabilityModal, { type AvailabilityPayload } from "./ScreeningAvailabilityModal";
@@ -22,12 +32,46 @@ import { getMovieMetadataByTitle } from "../lib/tmdb";
 
 const PENDING_CAMPAIGN_VOTE_KEY = "reelvotes:pending-campaign-vote";
 const LOCAL_BOOKMARKS_KEY_PREFIX = "reelvotes:local-bookmarks:";
+const VOTE_SUCCESS_AB_TEST_KEY = "reelvotes:ab:post-vote-invite:v1";
 
 type PendingCampaignVote = {
   campaignId: string;
   campaignMovieId: string;
   createdAt: number;
 };
+
+type VoteSuccessVariant = "control_a" | "variant_b";
+
+interface PostVoteExperimentSummary {
+  testId: string;
+  sinceDays: number;
+  scannedEvents: number;
+  totals: {
+    impressions: number;
+    inviteClicks: number;
+    dismisses: number;
+  };
+  variants: {
+    control_a: {
+      impression: number;
+      invite_click: number;
+      dismiss: number;
+      inviteClickRate: number;
+      dismissRate: number;
+    };
+    variant_b: {
+      impression: number;
+      invite_click: number;
+      dismiss: number;
+      inviteClickRate: number;
+      dismissRate: number;
+    };
+  };
+  lift: {
+    inviteClickRateDelta: number;
+    inviteClickRateDeltaPct: number;
+  };
+}
 
 const ADMIN_EMAILS = new Set([
   "rohan@reelvotes.com",
@@ -401,7 +445,6 @@ function toDateKey(date: Date): string {
 function campaignDateKey(campaign: CampaignSummary): string {
   const rawCandidates = [
     campaign.campaignWindow?.startDate,
-    campaign.deadTimeSlot?.dateRangeStart,
     campaign.deadTimeSlot?.screeningDateTime,
     campaign.screeningDateTime,
   ];
@@ -485,6 +528,189 @@ function clearPendingCampaignVote() {
   }
 }
 
+function hashToUInt32(value: string): number {
+  let h = 2166136261;
+  const s = String(value || "");
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function chooseVariantFromSeed(seed: string): VoteSuccessVariant {
+  const hash = hashToUInt32(seed);
+  return hash % 2 === 0 ? "control_a" : "variant_b";
+}
+
+function resolveVoteSuccessVariant(seedHint: string): VoteSuccessVariant {
+  if (typeof window === "undefined") return "control_a";
+
+  try {
+    const existing = String(window.localStorage.getItem(VOTE_SUCCESS_AB_TEST_KEY) || "").trim();
+    if (existing === "control_a" || existing === "variant_b") {
+      return existing;
+    }
+
+    const seed = seedHint || `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const chosen = chooseVariantFromSeed(seed);
+    window.localStorage.setItem(VOTE_SUCCESS_AB_TEST_KEY, chosen);
+    return chosen;
+  } catch {
+    return chooseVariantFromSeed(seedHint || "fallback");
+  }
+}
+
+async function trackVoteModalExperimentEvent(eventName: "impression" | "invite_click" | "dismiss", payload: {
+  variant: VoteSuccessVariant;
+  campaignId: string;
+}) {
+  if (typeof window === "undefined") return;
+  const eventPayload = {
+    event: "post_vote_modal_ab_test",
+    ab_test: "post_vote_invite_v1",
+    ab_event: eventName,
+    variant: payload.variant,
+    campaign_id: payload.campaignId,
+  };
+
+  const dataLayer = (window as any).dataLayer;
+  if (Array.isArray(dataLayer)) {
+    dataLayer.push(eventPayload);
+  }
+
+  try {
+    await logPostVoteExperimentEvent({
+      eventName,
+      variant: payload.variant,
+      campaignId: payload.campaignId,
+    });
+  } catch (error) {
+    console.warn("Could not persist post-vote A/B event:", error);
+  }
+}
+
+function percentFromRatio(value: number): string {
+  const n = Number(value || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0.0%";
+  return `${(n * 100).toFixed(1)}%`;
+}
+
+function AdminPostVoteExperimentMetrics({
+  adminEmail,
+  visible,
+}: {
+  adminEmail: string;
+  visible: boolean;
+}) {
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [summary, setSummary] = useState<PostVoteExperimentSummary | null>(null);
+
+  const loadMetrics = useCallback(async () => {
+    if (!visible || !adminEmail) return;
+    setLoading(true);
+    setError("");
+    try {
+      const response: any = await getPostVoteExperimentMetrics({ adminEmail, sinceDays: 30 });
+      const data = response?.data?.summary || null;
+      setSummary(data);
+    } catch (err: any) {
+      console.error("Could not load post-vote experiment metrics:", err);
+      setError(String(err?.message || "Could not load experiment metrics."));
+    } finally {
+      setLoading(false);
+    }
+  }, [visible, adminEmail]);
+
+  useEffect(() => {
+    void loadMetrics();
+  }, [loadMetrics]);
+
+  if (!visible) return null;
+
+  return (
+    <section className="mb-4 rounded-2xl border border-line bg-cream p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-faint">Experiment Dashboard</p>
+          <h3 className="mt-1 font-display text-lg font-semibold text-ink">Post-vote Invite A/B Test (30d)</h3>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            void loadMetrics();
+          }}
+          className="rounded-full border border-line px-3 py-1.5 text-xs font-semibold text-ink-soft transition-colors hover:border-marquee hover:text-marquee"
+        >
+          {loading ? "Refreshing…" : "Refresh"}
+        </button>
+      </div>
+
+      {error && <p className="mt-3 text-sm text-red-600">{error}</p>}
+
+      {summary && !error && (
+        <>
+          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="rounded-xl border border-line bg-paper p-3">
+              <p className="text-[11px] uppercase tracking-wide text-ink-faint">Impressions</p>
+              <p className="mt-1 font-display text-xl font-semibold text-ink">{summary.totals.impressions}</p>
+            </div>
+            <div className="rounded-xl border border-line bg-paper p-3">
+              <p className="text-[11px] uppercase tracking-wide text-ink-faint">Invite clicks</p>
+              <p className="mt-1 font-display text-xl font-semibold text-ink">{summary.totals.inviteClicks}</p>
+            </div>
+            <div className="rounded-xl border border-line bg-paper p-3">
+              <p className="text-[11px] uppercase tracking-wide text-ink-faint">Dismisses</p>
+              <p className="mt-1 font-display text-xl font-semibold text-ink">{summary.totals.dismisses}</p>
+            </div>
+            <div className="rounded-xl border border-line bg-paper p-3">
+              <p className="text-[11px] uppercase tracking-wide text-ink-faint">CTR lift (B vs A)</p>
+              <p className={`mt-1 font-display text-xl font-semibold ${summary.lift.inviteClickRateDeltaPct >= 0 ? "text-emerald" : "text-red-600"}`}>
+                {summary.lift.inviteClickRateDeltaPct >= 0 ? "+" : ""}{summary.lift.inviteClickRateDeltaPct.toFixed(2)}%
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full min-w-[520px] border-collapse text-sm">
+              <thead>
+                <tr className="border-b border-line text-left text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
+                  <th className="pb-2 pr-3">Variant</th>
+                  <th className="pb-2 pr-3">Impressions</th>
+                  <th className="pb-2 pr-3">Invite clicks</th>
+                  <th className="pb-2 pr-3">Invite CTR</th>
+                  <th className="pb-2">Dismiss rate</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr className="border-b border-line-soft">
+                  <td className="py-2.5 pr-3 font-semibold text-ink">Control A</td>
+                  <td className="py-2.5 pr-3 text-ink-soft">{summary.variants.control_a.impression}</td>
+                  <td className="py-2.5 pr-3 text-ink-soft">{summary.variants.control_a.invite_click}</td>
+                  <td className="py-2.5 pr-3 text-ink-soft">{percentFromRatio(summary.variants.control_a.inviteClickRate)}</td>
+                  <td className="py-2.5 text-ink-soft">{percentFromRatio(summary.variants.control_a.dismissRate)}</td>
+                </tr>
+                <tr>
+                  <td className="py-2.5 pr-3 font-semibold text-ink">Variant B</td>
+                  <td className="py-2.5 pr-3 text-ink-soft">{summary.variants.variant_b.impression}</td>
+                  <td className="py-2.5 pr-3 text-ink-soft">{summary.variants.variant_b.invite_click}</td>
+                  <td className="py-2.5 pr-3 text-ink-soft">{percentFromRatio(summary.variants.variant_b.inviteClickRate)}</td>
+                  <td className="py-2.5 text-ink-soft">{percentFromRatio(summary.variants.variant_b.dismissRate)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {!summary && !loading && !error && (
+        <p className="mt-3 text-sm text-ink-soft">No metrics yet. Events will appear after post-vote modal activity.</p>
+      )}
+    </section>
+  );
+}
+
 interface AvailabilityDateSummary {
   date: string;
   voters: number;
@@ -565,14 +791,14 @@ function AdminAvailabilitySummary({ campaignId }: { campaignId: string }) {
   );
 
   let best: { date: string; label: string; count: number } | null = null;
-  dates.forEach((row) => {
-    AVAILABILITY_BUCKETS.forEach((bucket) => {
+  for (const row of dates) {
+    for (const bucket of AVAILABILITY_BUCKETS) {
       const count = row[bucket.key];
       if (count > 0 && (!best || count > best.count)) {
         best = { date: row.date, label: bucket.label, count };
       }
-    });
-  });
+    }
+  }
 
   return (
     <div className="mt-2 rounded-xl border border-line bg-cream p-2.5">
@@ -692,6 +918,7 @@ export default function CampaignExplorer({
   const [showFloatingCreate, setShowFloatingCreate] = useState(false);
   const [activeCompactCampaignIndex, setActiveCompactCampaignIndex] = useState(0);
   const [voteSuccessCampaignId, setVoteSuccessCampaignId] = useState<string | null>(null);
+  const [voteSuccessVariant, setVoteSuccessVariant] = useState<VoteSuccessVariant>("control_a");
   const [availabilityPrompt, setAvailabilityPrompt] = useState<{
     campaign: CampaignSummary;
     votedTitle: string;
@@ -764,7 +991,7 @@ export default function CampaignExplorer({
     setActiveCompactCampaignIndex((prev) => (prev === closestIndex ? prev : closestIndex));
   }
 
-  function handleCompactCarouselTouchStart(event: TouchEvent<HTMLDivElement>) {
+  function handleCompactCarouselTouchStart(event: ReactTouchEvent<HTMLDivElement>) {
     const container = event.currentTarget;
     const cards = Array.from(container.children) as HTMLElement[];
     if (cards.length <= 1) return;
@@ -786,7 +1013,7 @@ export default function CampaignExplorer({
     compactTouchStartIndexRef.current = closestIndex;
   }
 
-  function handleCompactCarouselTouchEnd(event: TouchEvent<HTMLDivElement>) {
+  function handleCompactCarouselTouchEnd(event: ReactTouchEvent<HTMLDivElement>) {
     const startX = compactTouchStartXRef.current;
     const startIndex = compactTouchStartIndexRef.current;
     compactTouchStartXRef.current = null;
@@ -881,6 +1108,12 @@ export default function CampaignExplorer({
   }
 
   function closeVoteSuccessDialog() {
+    if (voteSuccessCampaignId) {
+      void trackVoteModalExperimentEvent("dismiss", {
+        variant: voteSuccessVariant,
+        campaignId: voteSuccessCampaignId,
+      });
+    }
     setVoteSuccessCampaignId(null);
   }
 
@@ -1144,7 +1377,7 @@ export default function CampaignExplorer({
   useEffect(() => {
     if (!showDateFilter) return;
 
-    const onDocPointerDown = (event: MouseEvent | TouchEvent) => {
+    const onDocPointerDown = (event: Event) => {
       const target = event.target as Node | null;
       if (!target) return;
       if (datePickerRef.current?.contains(target)) return;
@@ -1511,15 +1744,15 @@ export default function CampaignExplorer({
 
             let nextChoices = row.choices;
             if (returnedMovies) {
-              const byId = new Map(
+              const byId: Map<string, Record<string, any>> = new Map(
                 returnedMovies
-                  .map((movie: any) => [String(movie?.campaignMovieId || ""), movie] as const)
-                  .filter(([id]) => Boolean(id)),
+                  .map((movie: any): [string, Record<string, any>] => [String(movie?.campaignMovieId || ""), movie || {}])
+                  .filter((entry: [string, any]) => Boolean(entry[0])),
               );
-              const byPosition = new Map(
+              const byPosition: Map<number, Record<string, any>> = new Map(
                 returnedMovies
-                  .map((movie: any) => [Number(movie?.originalPosition || 0), movie] as const)
-                  .filter(([position]) => position > 0),
+                  .map((movie: any): [number, Record<string, any>] => [Number(movie?.originalPosition || 0), movie || {}])
+                  .filter((entry: [number, any]) => entry[0] > 0),
               );
 
               nextChoices = row.choices.map((choice) => {
@@ -1741,14 +1974,34 @@ export default function CampaignExplorer({
     return campaigns.find((campaign) => campaign.id === voteSuccessCampaignId) || null;
   }, [campaigns, voteSuccessCampaignId]);
 
+  useEffect(() => {
+    if (!voteSuccessCampaign) return;
+    const seedHint = [
+      String(authUser?.uid || "").trim(),
+      canonicalizeEmail(String(authUser?.email || "")),
+      String(voteSuccessCampaign.id || "").trim(),
+    ].filter(Boolean).join("|");
+
+    const assigned = resolveVoteSuccessVariant(seedHint);
+    setVoteSuccessVariant(assigned);
+    void trackVoteModalExperimentEvent("impression", {
+      variant: assigned,
+      campaignId: voteSuccessCampaign.id,
+    });
+  }, [voteSuccessCampaign, authUser?.uid, authUser?.email]);
+
   const voteSuccessModal = voteSuccessCampaign && typeof document !== "undefined"
     ? createPortal(
       <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label="Vote success">
         <div className="w-full max-w-xl rounded-2xl border border-line bg-paper p-5 shadow-[0_24px_80px_-24px_rgba(0,0,0,0.75)] sm:p-6">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <p className="text-xs font-semibold uppercase tracking-wide text-marquee">Vote Submitted</p>
-              <h3 className="mt-2 font-display text-2xl font-semibold text-ink">Thank you for voting!</h3>
+              <p className="text-xs font-semibold uppercase tracking-wide text-marquee">
+                {voteSuccessVariant === "variant_b" ? "Variant B" : "Control A"}
+              </p>
+              <h3 className="mt-2 font-display text-2xl font-semibold text-ink">
+                {voteSuccessVariant === "variant_b" ? "Your vote counts!" : "Vote submitted!"}
+              </h3>
             </div>
             <button
               type="button"
@@ -1763,31 +2016,43 @@ export default function CampaignExplorer({
             </button>
           </div>
 
-          <p className="mt-3 text-sm leading-relaxed text-ink-soft">
-            Thank you for voting! Share with friends to reach our vote goal to make this screening a reality and watch with them! See other campaigns as well!
-          </p>
+          {voteSuccessVariant === "variant_b" ? (
+            <p className="mt-3 text-sm leading-relaxed text-ink-soft">
+              Know someone who loves this movie?
+            </p>
+          ) : (
+            <p className="mt-3 text-sm leading-relaxed text-ink-soft">
+              Thanks for voting.
+            </p>
+          )}
 
           <div className="mt-5 flex flex-col gap-2 sm:flex-row sm:justify-end">
-            <button
-              type="button"
-              onClick={async () => {
-                await handleShare(voteSuccessCampaign);
-              }}
-              className="inline-flex items-center justify-center gap-2 rounded-full border border-marquee/50 bg-marquee/10 px-4 py-2.5 text-sm font-semibold text-marquee transition-colors hover:bg-marquee/20"
-            >
-              <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-                <path d="M22 2 11 13" />
-                <path d="m22 2-7 20-4-9-9-4 20-7z" />
-              </svg>
-              <span>Share</span>
-            </button>
+            {voteSuccessVariant === "variant_b" ? (
+              <button
+                type="button"
+                onClick={async () => {
+                  void trackVoteModalExperimentEvent("invite_click", {
+                    variant: voteSuccessVariant,
+                    campaignId: voteSuccessCampaign.id,
+                  });
+                  await handleShare(voteSuccessCampaign);
+                }}
+                className="inline-flex items-center justify-center gap-2 rounded-full bg-marquee px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-marquee/90"
+              >
+                <span>Invite friends to vote</span>
+              </button>
+            ) : null}
 
             <a
               href="/campaigns"
               onClick={closeVoteSuccessDialog}
-              className="inline-flex items-center justify-center rounded-full bg-marquee px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-marquee/90"
+              className={`inline-flex items-center justify-center rounded-full px-4 py-2.5 text-sm font-semibold transition-colors ${
+                voteSuccessVariant === "variant_b"
+                  ? "border border-line text-ink hover:border-marquee hover:text-marquee"
+                  : "bg-marquee text-white hover:bg-marquee/90"
+              }`}
             >
-              See More Campaigns
+              {voteSuccessVariant === "variant_b" ? "Not now" : "See More Campaigns"}
             </a>
           </div>
         </div>
@@ -2269,6 +2534,11 @@ export default function CampaignExplorer({
           Show archived campaigns
         </label>
       )}
+
+      <AdminPostVoteExperimentMetrics
+        adminEmail={signedInEmail}
+        visible={Boolean(isAdminUser && mode === "all")}
+      />
 
       <div ref={feedContainerRef} className={gridContainerClass}>
         {isFeedLayout ? (

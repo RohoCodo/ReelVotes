@@ -57,7 +57,7 @@ function classifySuspiciousTitle(title) {
   if (/^[-+]?\d{1,4}%$/.test(t)) return "percent_like";
   if (/^[A-Za-z]$/.test(t)) return "single_letter";
   if (/^(W|CW|TR|ND|NE|NP|TC|N\/A|NA)$/i.test(t)) return "column_tokens";
-  if (/\b(copyright|comscore)\b/i.test(t)) return "copyright_like";
+  if (/\bcopyright\b/i.test(t)) return "copyright_like";
   if (/^[A-Za-z .'/&-]+,\s*[A-Z]{2}$/.test(t)) return "city_state_like";
   return null;
 }

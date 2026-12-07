@@ -1,0 +1,10 @@
+business_date,show_start_local,film_title,auditorium,seats_available,tickets_sold,gross_usd,avg_ticket_usd
+2026-10-02,20:00,Anora,Main Hall,185,141,2115.00,15.00
+2026-10-09,20:00,A Real Pain,Main Hall,185,132,1980.00,15.00
+2026-10-16,20:00,Flow,Main Hall,185,118,1770.00,15.00
+2026-10-23,20:00,No Other Land,Main Hall,185,109,1635.00,15.00
+2026-10-30,20:00,Bird,Main Hall,185,101,1515.00,15.00
+2026-11-06,20:00,Hausu,Main Hall,185,146,2044.00,14.00
+2026-11-13,20:00,Stop Making Sense,Main Hall,185,154,2156.00,14.00
+2026-11-20,20:00,Before Sunrise,Main Hall,185,133,1862.00,14.00
+2026-11-27,20:00,Y Tu Mama Tambien,Main Hall,185,127,1778.00,14.00

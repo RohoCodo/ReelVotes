@@ -38,6 +38,12 @@ export interface CampaignSummary {
   slug: string;
   origin: CampaignOrigin;
   createdByEmail: string | null;
+  hostClaims?: Record<string, {
+    theaterName: string | null;
+    theaterKey: string | null;
+    claimedByEmail: string | null;
+    claimedByUid: string | null;
+  }>;
   ticketUrl?: string | null;
   ticketPriceCents?: number | null;
   licensingFeeCents?: number | null;
@@ -453,6 +459,25 @@ function buildCampaignSummary(id: string, data: Record<string, unknown>): Campai
   const countsSource = data.counts && typeof data.counts === "object" ? (data.counts as Record<string, unknown>) : {};
   const replacementSource =
     data.replacement && typeof data.replacement === "object" ? (data.replacement as Record<string, unknown>) : {};
+  const hostClaimsSource =
+    data.hostClaims && typeof data.hostClaims === "object" ? (data.hostClaims as Record<string, unknown>) : {};
+  const hostClaims = Object.fromEntries(
+    Object.entries(hostClaimsSource)
+      .filter(([, value]) => value && typeof value === "object")
+      .map(([claimKey, value]) => {
+        const row = value as Record<string, unknown>;
+        return [
+          String(claimKey || "").trim(),
+          {
+            theaterName: row.theaterName ? String(row.theaterName).trim() : null,
+            theaterKey: row.theaterKey ? String(row.theaterKey).trim() : null,
+            claimedByEmail: row.claimedByEmail ? String(row.claimedByEmail).trim().toLowerCase() : null,
+            claimedByUid: row.claimedByUid ? String(row.claimedByUid).trim() : null,
+          },
+        ] as const;
+      })
+      .filter(([claimKey]) => Boolean(claimKey)),
+  );
 
   const pickTicketUrl = (...sources: Array<Record<string, unknown> | null | undefined>): string | null => {
     const candidateKeys = [
@@ -564,6 +589,7 @@ function buildCampaignSummary(id: string, data: Record<string, unknown>): Campai
     slug: String(data.slug || id).trim(),
     origin: "campaign",
     createdByEmail,
+    hostClaims,
     ticketUrl: pickTicketUrl(data, deadTimeSlotSource, campaignWindowSource),
     ticketPriceCents:
       Number.isFinite(Number(data.ticketPriceCents)) && Number(data.ticketPriceCents) > 0
