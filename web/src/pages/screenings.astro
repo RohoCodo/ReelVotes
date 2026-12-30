@@ -60,6 +60,8 @@ import CampaignExplorer from "../components/CampaignExplorer.tsx";
         <CampaignExplorer
           layout="feed"
           statusFilter={["scheduled", "confirmed", "screening"]}
+          allowDateSortControls={true}
+          screeningWindowFilter="future"
           showCreateButton={true}
           readOnly={true}
           client:visible
@@ -73,7 +75,16 @@ import CampaignExplorer from "../components/CampaignExplorer.tsx";
         Past Campaigns can be viewed here
       </p>
       <div class="mt-8">
-        <CampaignExplorer layout="feed" mode="historical-votes" showCreateButton={true} readOnly={true} client:visible />
+        <CampaignExplorer
+          layout="feed"
+          mode="historical-votes"
+          allowDateSortControls={true}
+          screeningWindowFilter="past"
+          showCreateButton={true}
+          readOnly={true}
+          allowHistoricalAdminControls={true}
+          client:visible
+        />
       </div>
     </div>
 

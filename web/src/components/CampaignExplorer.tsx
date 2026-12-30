@@ -12,6 +12,7 @@ import {
   createReservationSetup,
   getPostVoteExperimentMetrics,
   logPostVoteExperimentEvent,
+  rewardsAdminSetScreeningOutcome,
   submitScreeningAvailability,
   updateCampaignMovies,
   upsertCampaignMovieVote,
@@ -212,6 +213,14 @@ function writeLocalBookmarksByUser(uid: string, bookmarksById: Record<string, bo
   } catch {
     // Ignore storage write failures.
   }
+}
+
+function parseLegacyEventIdFromCampaignId(campaignId: string): string | null {
+  const raw = String(campaignId || "").trim();
+  const prefix = "legacy_vote_";
+  if (!raw.startsWith(prefix)) return null;
+  const eventId = raw.slice(prefix.length).trim();
+  return eventId || null;
 }
 
 function rankBadgeClass(rank: number): string {
@@ -462,6 +471,98 @@ function campaignDateKey(campaign: CampaignSummary): string {
     const parsed = new Date(value);
     if (!Number.isNaN(parsed.getTime())) {
       return toDateKey(parsed);
+    }
+  }
+
+  // Fallback for labels like "Oct 27 @ 9 pm ..." used by legacy records.
+  const label = String(campaign.dateWindowLabel || "").trim();
+  const monthDayMatch = label.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:,\s*(\d{4}))?/i);
+  if (monthDayMatch) {
+    const monthToken = String(monthDayMatch[1] || "").slice(0, 3).toLowerCase();
+    const day = Number(monthDayMatch[2] || 0);
+    const yearFromLabel = Number(monthDayMatch[3] || 0);
+    const monthMap: Record<string, number> = {
+      jan: 0,
+      feb: 1,
+      mar: 2,
+      apr: 3,
+      may: 4,
+      jun: 5,
+      jul: 6,
+      aug: 7,
+      sep: 8,
+      oct: 9,
+      nov: 10,
+      dec: 11,
+    };
+    const monthIndex = monthMap[monthToken];
+    if (Number.isInteger(monthIndex) && Number.isFinite(day) && day >= 1 && day <= 31) {
+      const inferredYear = Number.isFinite(yearFromLabel) && yearFromLabel > 0 ? yearFromLabel : new Date().getFullYear();
+      const parsed = new Date(inferredYear, monthIndex, day);
+      if (!Number.isNaN(parsed.getTime())) {
+        return toDateKey(parsed);
+      }
+    }
+  }
+
+  return "";
+}
+
+function screeningDateKeyForTabFilter(campaign: CampaignSummary): string {
+  // For Screenings tabs, classify by the actual screening datetime first.
+  const rawCandidates = [
+    campaign.deadTimeSlot?.screeningDateTime,
+    campaign.screeningDateTime,
+    campaign.campaignWindow?.endDate,
+    campaign.campaignWindow?.startDate,
+  ];
+
+  for (const rawValue of rawCandidates) {
+    const value = String(rawValue || "").trim();
+    if (!value) continue;
+
+    const dateOnlyMatch = value.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (dateOnlyMatch) {
+      return dateOnlyMatch[1];
+    }
+
+    const parsed = new Date(value);
+    if (!Number.isNaN(parsed.getTime())) {
+      return toDateKey(parsed);
+    }
+  }
+
+  // Fallback: parse human-readable labels such as "Oct 27 @ 9 pm ...".
+  const label = String(campaign.dateWindowLabel || "").trim();
+  if (label) {
+    const monthDayMatch = label.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:,\s*(\d{4}))?/i);
+    if (monthDayMatch) {
+      const monthToken = String(monthDayMatch[1] || "").slice(0, 3).toLowerCase();
+      const day = Number(monthDayMatch[2] || 0);
+      const yearFromLabel = Number(monthDayMatch[3] || 0);
+      const monthMap: Record<string, number> = {
+        jan: 0,
+        feb: 1,
+        mar: 2,
+        apr: 3,
+        may: 4,
+        jun: 5,
+        jul: 6,
+        aug: 7,
+        sep: 8,
+        oct: 9,
+        nov: 10,
+        dec: 11,
+      };
+      const monthIndex = monthMap[monthToken];
+      if (Number.isInteger(monthIndex) && Number.isFinite(day) && day >= 1 && day <= 31) {
+        const now = new Date();
+        const inferredYear = Number.isFinite(yearFromLabel) && yearFromLabel > 0 ? yearFromLabel : now.getFullYear();
+        const parsed = new Date(inferredYear, monthIndex, day);
+        if (!Number.isNaN(parsed.getTime())) {
+          return toDateKey(parsed);
+        }
+      }
     }
   }
 
@@ -872,19 +973,25 @@ export default function CampaignExplorer({
   layout = "grid",
   mode = "all",
   sortBy = "default",
+  allowDateSortControls = false,
+  screeningWindowFilter = "all",
   showCreateButton = true,
   showSearch = true,
   statusFilter,
   readOnly = false,
+  allowHistoricalAdminControls = false,
 }: {
   compact?: boolean;
   layout?: "grid" | "feed";
   mode?: "all" | "historical-votes";
-  sortBy?: "default" | "votes-desc";
+  sortBy?: "default" | "votes-desc" | "date-desc" | "date-asc";
+  allowDateSortControls?: boolean;
+  screeningWindowFilter?: "all" | "future" | "past";
   showCreateButton?: boolean;
   showSearch?: boolean;
   statusFilter?: CampaignSummary["status"][];
   readOnly?: boolean;
+  allowHistoricalAdminControls?: boolean;
 }) {
   const [campaigns, setCampaigns] = useState<CampaignSummary[] | null>(null);
   const [search, setSearch] = useState("");
@@ -893,6 +1000,7 @@ export default function CampaignExplorer({
   const [showDateFilter, setShowDateFilter] = useState(false);
   const [datePickerMonths, setDatePickerMonths] = useState(1);
   const [authUser, setAuthUser] = useState<User | null | undefined>(undefined);
+  const [hasAdminClaim, setHasAdminClaim] = useState(false);
   const [pendingById, setPendingById] = useState<Record<string, boolean>>({});
   const [pendingVoteById, setPendingVoteById] = useState<Record<string, boolean>>({});
   const [pendingBookmarkById, setPendingBookmarkById] = useState<Record<string, boolean>>({});
@@ -916,6 +1024,9 @@ export default function CampaignExplorer({
   const [canRenderFloatingCreate, setCanRenderFloatingCreate] = useState(false);
   const [floatingCreateRight, setFloatingCreateRight] = useState(16);
   const [showFloatingCreate, setShowFloatingCreate] = useState(false);
+  const [dateSortOrder, setDateSortOrder] = useState<"date-desc" | "date-asc">(
+    sortBy === "date-asc" ? "date-asc" : "date-desc",
+  );
   const [activeCompactCampaignIndex, setActiveCompactCampaignIndex] = useState(0);
   const [voteSuccessCampaignId, setVoteSuccessCampaignId] = useState<string | null>(null);
   const [voteSuccessVariant, setVoteSuccessVariant] = useState<VoteSuccessVariant>("control_a");
@@ -942,6 +1053,12 @@ export default function CampaignExplorer({
   const floatingCreateTriggerRef = useRef<HTMLDivElement | null>(null);
   const datePickerRef = useRef<HTMLDivElement | null>(null);
   const isFeedLayout = layout === "feed" && !compact;
+
+  useEffect(() => {
+    if (sortBy === "date-asc" || sortBy === "date-desc") {
+      setDateSortOrder(sortBy);
+    }
+  }, [sortBy]);
 
   function handleCarouselScroll(campaignId: string, event: UIEvent<HTMLDivElement>) {
     const container = event.currentTarget;
@@ -1276,6 +1393,33 @@ export default function CampaignExplorer({
   }, []);
 
   useEffect(() => {
+    let active = true;
+
+    async function resolveAdminClaim() {
+      if (!authUser) {
+        if (active) setHasAdminClaim(false);
+        return;
+      }
+
+      try {
+        // Force refresh so custom claims (admin/super_admin) are up to date.
+        const tokenResult = await authUser.getIdTokenResult(true);
+        const claims = (tokenResult?.claims || {}) as Record<string, unknown>;
+        const role = String(claims.role || "").trim().toLowerCase();
+        const nextIsAdmin = claims.admin === true || role === "super_admin";
+        if (active) setHasAdminClaim(Boolean(nextIsAdmin));
+      } catch {
+        if (active) setHasAdminClaim(false);
+      }
+    }
+
+    void resolveAdminClaim();
+    return () => {
+      active = false;
+    };
+  }, [authUser?.uid]);
+
+  useEffect(() => {
     if (typeof window === "undefined") return;
     const mediaQuery = window.matchMedia("(max-width: 639px)");
     const syncViewport = () => setIsMobileViewport(mediaQuery.matches);
@@ -1310,11 +1454,11 @@ export default function CampaignExplorer({
         writeLocalBookmarksByUser(authUser.uid, next);
       },
       (error) => {
-        console.error("[CampaignExplorer] Could not load bookmarks:", error);
         if (isPermissionDeniedError(error)) {
           setBookmarkedById(readLocalBookmarksByUser(authUser.uid));
           return;
         }
+        console.error("[CampaignExplorer] Could not load bookmarks:", error);
         setBookmarkedById({});
       },
     );
@@ -1686,6 +1830,59 @@ export default function CampaignExplorer({
       }));
     } catch (error) {
       setActionError(String((error as any)?.message || "Could not update campaign status."));
+    } finally {
+      setAdminPendingById((prev) => ({ ...prev, [campaign.id]: false }));
+    }
+  }
+
+  async function handleAdminSetHistoricalOutcome(campaign: CampaignSummary, status: "scheduled" | "cancelled") {
+    setActionError("");
+    if (campaign.origin === "historical-vote") {
+      const eventId = parseLegacyEventIdFromCampaignId(campaign.id);
+      if (!eventId) {
+        setActionError("Could not map this historical screening to an event record.");
+        return;
+      }
+
+      setAdminPendingById((prev) => ({ ...prev, [campaign.id]: true }));
+      try {
+        await rewardsAdminSetScreeningOutcome({ eventId, outcome: status });
+        setCampaigns((prev) => {
+          if (!prev) return prev;
+          return prev.map((row) => (row.id === campaign.id ? { ...row, status } : row));
+        });
+      } catch (error) {
+        setActionError(String((error as any)?.message || "Could not update screening outcome."));
+      } finally {
+        setAdminPendingById((prev) => ({ ...prev, [campaign.id]: false }));
+      }
+      return;
+    }
+
+    setAdminPendingById((prev) => ({ ...prev, [campaign.id]: true }));
+    try {
+      const selectedMovieTitle = String(campaign.selectedMovieTitle || rankCampaignChoices(campaign.choices)[0]?.title || "").trim();
+      const response: any = await adminSetCampaignStatus({
+        campaignId: campaign.id,
+        status,
+        selectedMovieTitle,
+        skipPledgePrereq: true,
+      });
+
+      const nextStatus = String(response?.data?.status || status) as CampaignSummary["status"];
+      setCampaigns((prev) => {
+        if (!prev) return prev;
+        return prev.map((row) => (
+          row.id === campaign.id
+            ? {
+                ...row,
+                status: nextStatus,
+              }
+            : row
+        ));
+      });
+    } catch (error) {
+      setActionError(String((error as any)?.message || "Could not update screening outcome."));
     } finally {
       setAdminPendingById((prev) => ({ ...prev, [campaign.id]: false }));
     }
@@ -2064,7 +2261,7 @@ export default function CampaignExplorer({
   const signedInEmail = canonicalizeEmail(
     String(authUser?.email || auth.currentUser?.email || ""),
   );
-  const isAdminUser = Boolean(signedInEmail && ADMIN_EMAILS.has(signedInEmail));
+  const isAdminUser = hasAdminClaim || Boolean(signedInEmail && ADMIN_EMAILS.has(signedInEmail));
 
   const visible = useMemo(() => {
     if (!campaigns) return null;
@@ -2078,6 +2275,13 @@ export default function CampaignExplorer({
       if (allowedStatuses && !allowedStatuses.has(campaign.status)) return false;
       // Archived campaigns are hidden unless the admin explicitly shows them.
       if (!allowedStatuses && campaign.status === "archived" && !showArchived) return false;
+      if (screeningWindowFilter !== "all") {
+        const candidateDate = screeningDateKeyForTabFilter(campaign);
+        if (!candidateDate) return false;
+        const todayKey = toDateKey(new Date());
+        if (screeningWindowFilter === "future" && candidateDate < todayKey) return false;
+        if (screeningWindowFilter === "past" && candidateDate >= todayKey) return false;
+      }
       if (start || end) {
         const candidateDate = campaignDateKey(campaign);
         if (!candidateDate) return false;
@@ -2092,7 +2296,8 @@ export default function CampaignExplorer({
       );
     });
 
-    const sortedRows = sortBy === "votes-desc"
+    const effectiveSortBy = allowDateSortControls ? dateSortOrder : sortBy;
+    const sortedRows = effectiveSortBy === "votes-desc"
       ? [...rows].sort((a, b) => {
           const totalVotesA = rankCampaignChoices(a.choices)
             .reduce((sum, choice) => sum + Math.max(0, Number(choice.voteCount || 0)), 0);
@@ -2112,10 +2317,23 @@ export default function CampaignExplorer({
 
           return a.title.localeCompare(b.title);
         })
+      : (effectiveSortBy === "date-desc" || effectiveSortBy === "date-asc")
+        ? [...rows].sort((a, b) => {
+            const dateA = campaignDateKey(a);
+            const dateB = campaignDateKey(b);
+            if (dateA && dateB && dateA !== dateB) {
+              return effectiveSortBy === "date-desc"
+                ? dateB.localeCompare(dateA)
+                : dateA.localeCompare(dateB);
+            }
+            if (dateA && !dateB) return -1;
+            if (!dateA && dateB) return 1;
+            return a.title.localeCompare(b.title);
+          })
       : rows;
 
     return sortedRows;
-  }, [campaigns, compact, search, selectedRange, sortBy, statusFilter, showArchived]);
+  }, [allowDateSortControls, campaigns, compact, dateSortOrder, screeningWindowFilter, search, selectedRange, sortBy, statusFilter, showArchived]);
 
   const gridContainerClass = useMemo(() => {
     if (isFeedLayout) {
@@ -2261,14 +2479,18 @@ export default function CampaignExplorer({
               const votePending = Boolean(pendingVoteById[campaign.id]);
               const supportPending = Boolean(pendingById[campaign.id]);
               const isHistoricalVoteCampaign = campaign.origin === "historical-vote";
+              const isHistoricalMode = mode === "historical-votes";
               const canVoteAtAll = !isHistoricalVoteCampaign && !readOnly;
               const canVote = canVoteAtAll;
+              const sectionLabel = readOnly
+                ? (isHistoricalMode ? "Previous screening" : "Future screening")
+                : (isHistoricalMode ? "Previous campaign" : "Active campaign");
 
               return (
                 <article key={campaign.id} className="min-w-full snap-start snap-always rounded-2xl border border-line bg-paper p-5">
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <p className="text-xs font-semibold uppercase tracking-wide text-marquee">Active campaign</p>
+                      <p className="text-xs font-semibold uppercase tracking-wide text-marquee">{sectionLabel}</p>
                       <h3 className="mt-2 font-display text-2xl font-semibold text-ink">{displayTitle}</h3>
                       <p className="mt-1 text-sm text-ink-soft">{campaign.dateWindowLabel} • {campaign.market}</p>
                     </div>
@@ -2277,7 +2499,7 @@ export default function CampaignExplorer({
                         href={`/campaigns#${campaign.id}`}
                         className="inline-flex items-center rounded-full border border-line px-3 py-1.5 text-[11px] font-semibold text-ink-soft transition-colors hover:border-marquee hover:text-marquee"
                       >
-                        Open campaign
+                        {readOnly ? "Open screening" : "Open campaign"}
                       </a>
                       <InfoHoverIcon
                         label="Campaign rights info"
@@ -2469,6 +2691,31 @@ export default function CampaignExplorer({
               placeholder={isMobileViewport ? "Search campaigns" : "Search campaigns by movies or campaign title"}
               className="w-full min-w-0 flex-1 rounded-xl border border-line bg-paper px-4 py-3 text-base text-ink outline-none transition-colors focus:border-marquee sm:text-sm"
             />
+            {allowDateSortControls && (
+              <div className="relative shrink-0">
+                <svg
+                  viewBox="0 0 24 24"
+                  className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  aria-hidden="true"
+                >
+                  <path d="M4 7h16" />
+                  <path d="M7 12h10" />
+                  <path d="M10 17h4" />
+                </svg>
+                <select
+                  value={dateSortOrder}
+                  onChange={(event) => setDateSortOrder(event.target.value === "date-asc" ? "date-asc" : "date-desc")}
+                  className="h-10 rounded-xl border border-line bg-paper pl-7 pr-7 text-xs font-medium text-ink-soft outline-none transition-colors hover:border-marquee hover:text-marquee"
+                  aria-label="Sort screenings by date"
+                >
+                  <option value="date-desc">Newest</option>
+                  <option value="date-asc">Oldest</option>
+                </select>
+              </div>
+            )}
             <div className="relative shrink-0" ref={datePickerRef}>
               <button
                 type="button"
@@ -2575,6 +2822,9 @@ export default function CampaignExplorer({
               const canVoteAtAll = !isHistoricalVoteCampaign && !readOnly;
               const canVote = canVoteAtAll;
               const leadLabel = readOnly ? "Winner" : "Leading";
+              const sectionLabel = readOnly
+                ? (isHistoricalMode ? "Previous screening" : "Future screening")
+                : (isHistoricalMode ? "Previous campaign" : "Active campaign");
               const displayTheater = getDisplayTheaterName(campaign);
               const totalVotes = rankedChoices.reduce((sum, choice) => sum + Math.max(0, Number(choice.voteCount || 0)), 0);
               const showReserveChip = readOnly ? reservationCount > 0 : true;
@@ -2590,7 +2840,7 @@ export default function CampaignExplorer({
                 <article id={campaign.id} key={campaign.id} className="snap-start snap-always flex scroll-mt-24 flex-col rounded-2xl border border-line bg-paper p-5">
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <p className="text-xs font-semibold uppercase tracking-wide text-marquee">Active campaign</p>
+                      <p className="text-xs font-semibold uppercase tracking-wide text-marquee">{sectionLabel}</p>
                       <h3 className="mt-2 font-display text-2xl font-semibold text-ink">{readOnly ? campaignTitleWithoutTheater(campaign) : displayTitle}</h3>
                       <p className="mt-1 text-sm text-ink-soft">{campaign.dateWindowLabel} • {campaign.market}</p>
                     </div>
@@ -2832,6 +3082,30 @@ export default function CampaignExplorer({
                         </button>
                       </div>
                     </div>
+
+                    {isAdminUser && allowHistoricalAdminControls && isHistoricalMode && readOnly && (
+                      <div className="mt-3 rounded-xl border border-line bg-paper/80 p-2.5">
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-faint">Admin screening outcome</p>
+                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={adminPending}
+                            onClick={() => handleAdminSetHistoricalOutcome(campaign, "scheduled")}
+                            className={`rounded-full border px-3 py-1.5 text-[11px] font-semibold transition-colors ${campaign.status === "scheduled" ? "border-emerald/40 bg-emerald/10 text-emerald" : "border-line text-ink-soft hover:text-ink"}`}
+                          >
+                            Scheduled
+                          </button>
+                          <button
+                            type="button"
+                            disabled={adminPending}
+                            onClick={() => handleAdminSetHistoricalOutcome(campaign, "cancelled")}
+                            className={`rounded-full border px-3 py-1.5 text-[11px] font-semibold transition-colors ${campaign.status === "cancelled" ? "border-red-300 bg-red-50 text-red-700" : "border-line text-ink-soft hover:text-ink"}`}
+                          >
+                            Cancelled
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {!readOnly &&
                       !isHistoricalVoteCampaign &&
@@ -3380,6 +3654,31 @@ export default function CampaignExplorer({
                     </button>
                   </div>
                 )}
+
+                {!compact && isAdminUser && allowHistoricalAdminControls && isHistoricalMode && readOnly && (
+                  <div className="mt-4 rounded-xl border border-line bg-cream p-3">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-faint">Admin screening outcome</p>
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={adminPending}
+                        onClick={() => handleAdminSetHistoricalOutcome(campaign, "scheduled")}
+                        className={`rounded-full border px-3 py-1.5 text-[11px] font-semibold transition-colors ${campaign.status === "scheduled" ? "border-emerald/40 bg-emerald/10 text-emerald" : "border-line text-ink-soft hover:text-ink"}`}
+                      >
+                        Scheduled
+                      </button>
+                      <button
+                        type="button"
+                        disabled={adminPending}
+                        onClick={() => handleAdminSetHistoricalOutcome(campaign, "cancelled")}
+                        className={`rounded-full border px-3 py-1.5 text-[11px] font-semibold transition-colors ${campaign.status === "cancelled" ? "border-red-300/50 bg-red-900/20 text-red-200" : "border-line text-ink-soft hover:text-ink"}`}
+                      >
+                        Cancelled
+                      </button>
+                    </div>
+                  </div>
+                )}
+
               </article>
             );
           })

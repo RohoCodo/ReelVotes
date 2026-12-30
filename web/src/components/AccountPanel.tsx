@@ -11,6 +11,7 @@ import {
 } from "../lib/firebase-core";
 import { auth, onAuthStateChanged, signInWithGoogle, signOut } from "../lib/firebase-auth";
 import { rememberPostAuthDestination } from "../lib/post-auth-redirect";
+import RewardsProgram from "./RewardsProgram";
 
 const LOCAL_BOOKMARKS_KEY_PREFIX = "reelvotes:local-bookmarks:";
 
@@ -24,7 +25,7 @@ type BookmarkedCampaignRecord = {
   bookmarkedAtMs: number;
 };
 
-type AccountTab = "campaigns" | "moviemarks" | "votes" | "reservations";
+type AccountTab = "campaigns" | "moviemarks" | "votes" | "reservations" | "rewards";
 
 type CampaignListItem = {
   campaignId: string;
@@ -100,6 +101,21 @@ export default function AccountPanel() {
   const [campaignActionPendingId, setCampaignActionPendingId] = useState("");
   const [campaignActionMessage, setCampaignActionMessage] = useState("");
   const [campaignActionError, setCampaignActionError] = useState("");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const syncTabWithHash = () => {
+      const hash = window.location.hash.toLowerCase();
+      if (hash === "#rewards-history" || hash === "#rewards") {
+        setActiveTab("rewards");
+      }
+    };
+
+    syncTabWithHash();
+    window.addEventListener("hashchange", syncTabWithHash);
+    return () => window.removeEventListener("hashchange", syncTabWithHash);
+  }, []);
 
   async function refreshCampaigns() {
     if (!authUser) {
@@ -357,6 +373,7 @@ export default function AccountPanel() {
     moviemarks: moviemarks.length,
     votes: movieVotes.length,
     reservations: reservations.length,
+    rewards: 0,
   };
 
   const tabItems = {
@@ -364,6 +381,7 @@ export default function AccountPanel() {
     moviemarks,
     votes: movieVotes,
     reservations,
+    rewards: [],
   }[activeTab];
 
   function toListItem(campaign: CampaignSummary, subtitle: string): CampaignListItem {
@@ -443,6 +461,10 @@ export default function AccountPanel() {
                 <span>Reservations</span>
                 <span className="rounded-full bg-cream/40 px-1.5 py-0.5 text-[10px] font-semibold leading-none">{tabCounts.reservations}</span>
               </button>
+              <button type="button" onClick={() => setActiveTab("rewards")} className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[11px] font-semibold transition-colors sm:px-4 sm:text-xs ${tabButtonClass(activeTab === "rewards")}`}>
+                <span aria-hidden="true">🏆</span>
+                <span>Rewards</span>
+              </button>
             </div>
 
             <div className="mt-4 rounded-3xl border border-line bg-cream p-4 shadow-[0_1px_0_rgba(255,255,255,0.02)_inset]">
@@ -452,8 +474,13 @@ export default function AccountPanel() {
                   {activeTab === "moviemarks" && "Moviemarks"}
                   {activeTab === "votes" && "Movie Votes"}
                   {activeTab === "reservations" && "Reservations"}
+                  {activeTab === "rewards" && "Rewards & History"}
                 </h3>
-                <span className="text-xs text-ink-faint">{tabItems.length} saved</span>
+                {activeTab !== "rewards" ? (
+                  <span className="text-xs text-ink-faint">{tabItems.length} saved</span>
+                ) : (
+                  <span className="text-xs text-ink-faint">Track and redeem</span>
+                )}
               </div>
               {activeTab === "campaigns" && (
                 <p className="mt-2 text-xs text-ink-faint">
@@ -461,7 +488,11 @@ export default function AccountPanel() {
                 </p>
               )}
 
-              {tabItems.length > 0 ? (
+              {activeTab === "rewards" ? (
+                <div id="rewards-history" className="mt-4">
+                  <RewardsProgram mode="account" accountCampaignVotes={movieVotes} />
+                </div>
+              ) : tabItems.length > 0 ? (
                 <div className="mt-4 grid gap-3">
                   {tabItems.map((item) => (
                     <div key={item.campaignId} className="rounded-2xl border border-line bg-paper p-4">

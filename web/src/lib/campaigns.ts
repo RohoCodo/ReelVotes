@@ -15,7 +15,7 @@ const LEGACY_SELECTED_MOVIE_OVERRIDES: Record<string, string> = {
   newparkway1: "The Matrix",
 };
 const LEGACY_UNAVAILABLE_MOVIES_BY_EVENT: Record<string, string[]> = {
-  newparkway1: ["The Fifth Element"],
+  newparkway1: [],
 };
 
 type CampaignOrigin = "campaign" | "historical-vote";
@@ -421,6 +421,65 @@ function normalizeLegacyChoices(raw: unknown): CampaignMovieChoice[] {
     .slice(0, 3);
 }
 
+function parseScreeningDateValue(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "number") return value;
+  if (value && typeof value === "object") {
+    const timestamp = value as { toMillis?: () => number; toDate?: () => Date; seconds?: number; _seconds?: number };
+    if (typeof timestamp.toMillis === "function") return timestamp.toMillis();
+    if (typeof timestamp.toDate === "function") return timestamp.toDate().getTime();
+    const seconds = Number(timestamp.seconds ?? timestamp._seconds);
+    if (Number.isFinite(seconds)) return seconds * 1000;
+  }
+  const text = String(value || "").trim();
+  return text ? Date.parse(text) : Number.NaN;
+}
+
+function parseScreeningDateLabel(value: unknown): number {
+  const label = String(value || "").trim();
+  if (!label) return Number.NaN;
+
+  const monthMatch = label.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:,?\s+(\d{4}))?/i);
+  const numericMatch = label.match(/\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/);
+  const monthMap: Record<string, number> = {
+    jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+    jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
+  };
+
+  let monthIndex: number;
+  let day: number;
+  let year: number;
+  if (monthMatch) {
+    monthIndex = monthMap[String(monthMatch[1]).slice(0, 3).toLowerCase()];
+    day = Number(monthMatch[2]);
+    year = Number(monthMatch[3]) || new Date().getFullYear();
+  } else if (numericMatch) {
+    monthIndex = Number(numericMatch[1]) - 1;
+    day = Number(numericMatch[2]);
+    year = Number(numericMatch[3]) || new Date().getFullYear();
+    if (year < 100) year += 2000;
+  } else {
+    return Number.NaN;
+  }
+
+  const timeMatch = label.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+  let hour = timeMatch ? Number(timeMatch[1]) : 0;
+  const minute = timeMatch ? Number(timeMatch[2] || 0) : 0;
+  if (timeMatch && String(timeMatch[3]).toLowerCase() === "pm" && hour < 12) hour += 12;
+  if (timeMatch && String(timeMatch[3]).toLowerCase() === "am" && hour === 12) hour = 0;
+
+  const parsed = new Date(year, monthIndex, day, hour, minute).getTime();
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
+function normalizeScreeningDateTime(...values: unknown[]): string | null {
+  for (const value of values) {
+    const millis = parseScreeningDateValue(value);
+    if (Number.isFinite(millis)) return new Date(millis).toISOString();
+  }
+  return null;
+}
+
 export function rankCampaignChoices(choices: CampaignMovieChoice[]): CampaignMovieChoice[] {
   return [...choices].sort((a, b) => {
     if (b.voteCount !== a.voteCount) return b.voteCount - a.voteCount;
@@ -440,6 +499,15 @@ function buildCampaignSummary(id: string, data: Record<string, unknown>): Campai
     data.deadTimeSlot && typeof data.deadTimeSlot === "object"
       ? (data.deadTimeSlot as Record<string, unknown>)
       : {};
+  const screeningDateTime = normalizeScreeningDateTime(
+    data.screeningDateTime,
+    deadTimeSlotSource.screeningDateTime,
+    data.screeningDate,
+    data.eventDate,
+    data.scheduledDateTime,
+    parseScreeningDateLabel(data.dateWindowLabel),
+    parseScreeningDateLabel(deadTimeSlotSource.label),
+  );
   const campaignWindowSource =
     data.campaignWindow && typeof data.campaignWindow === "object"
       ? (data.campaignWindow as Record<string, unknown>)
@@ -611,7 +679,7 @@ function buildCampaignSummary(id: string, data: Record<string, unknown>): Campai
       ? data.preferredTheaters.map((value) => String(value || "").trim()).filter(Boolean)
       : [],
     dateWindowLabel: String(data.dateWindowLabel || "Date window TBD").trim(),
-    screeningDateTime: data.screeningDateTime ? String(data.screeningDateTime).trim() : null,
+    screeningDateTime,
     deadTimeSlot: data.deadTimeSlot && typeof data.deadTimeSlot === "object"
       ? {
           slotId: String((data.deadTimeSlot as Record<string, unknown>).slotId || "").trim(),
@@ -630,9 +698,7 @@ function buildCampaignSummary(id: string, data: Record<string, unknown>): Campai
           timeLabel: (data.deadTimeSlot as Record<string, unknown>).timeLabel
             ? String((data.deadTimeSlot as Record<string, unknown>).timeLabel).trim()
             : null,
-          screeningDateTime: (data.deadTimeSlot as Record<string, unknown>).screeningDateTime
-            ? String((data.deadTimeSlot as Record<string, unknown>).screeningDateTime).trim()
-            : null,
+          screeningDateTime,
           label: (data.deadTimeSlot as Record<string, unknown>).label
             ? String((data.deadTimeSlot as Record<string, unknown>).label).trim()
             : null,
@@ -693,9 +759,23 @@ function resolveLegacyOverrideKey(eventId: string, data: Record<string, unknown>
 }
 
 function toScreeningSortTime(eventId: string, data: Record<string, unknown>): number {
-  const direct = String(data.screeningDateTime || "").trim();
-  const parsedDirect = direct ? Date.parse(direct) : Number.NaN;
-  if (Number.isFinite(parsedDirect)) return parsedDirect;
+  const rawCandidates = [
+    data.screeningDateTime,
+    data.screeningDate,
+    data.eventDate,
+    data.date,
+    data.scheduledDateTime,
+  ];
+  for (const rawValue of rawCandidates) {
+    const parsed = parseScreeningDateValue(rawValue);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  for (const rawLabel of [data.screeningLabel, data.dateWindowLabel, data.voteWindowLabel]) {
+    const parsed = parseScreeningDateLabel(rawLabel);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const parsedFromLegacyId = parseDateTimeFromEventId(eventId)?.getTime() ?? Number.NaN;
+  if (Number.isFinite(parsedFromLegacyId)) return parsedFromLegacyId;
   const parsedFromId = eventId ? Date.parse(eventId) : Number.NaN;
   return Number.isFinite(parsedFromId) ? parsedFromId : Number.NaN;
 }
@@ -735,9 +815,8 @@ function buildReadableScreeningLabel(eventId: string, data: Record<string, unkno
     return explicit;
   }
 
-  const screeningDateTime = String(data.screeningDateTime || "").trim();
-  const fromDateTime = screeningDateTime ? new Date(screeningDateTime) : null;
-  const resolved = fromDateTime && !Number.isNaN(fromDateTime.getTime()) ? fromDateTime : parseDateTimeFromEventId(eventId);
+  const resolvedMs = toScreeningSortTime(eventId, data);
+  const resolved = Number.isFinite(resolvedMs) ? new Date(resolvedMs) : null;
   if (!resolved) return explicit || eventId;
 
   return resolved.toLocaleString([], {
@@ -842,12 +921,17 @@ async function loadHistoricalVoteCampaigns(): Promise<CampaignSummary[]> {
             (choice) => toComparableMovieTitle(choice.title) === selectedKey,
           );
           if (match) {
-            topChoices[2] = match;
+            if (topChoices.length >= 3) {
+              topChoices[2] = match;
+            } else {
+              topChoices.push(match);
+            }
           }
         }
       }
 
-      if (topChoices.length < 3) return null;
+      // One event represents one screening, even if its ballot had fewer than
+      // three movie options. Do not require a full ballot to show the screening.
 
       const winningMovieRaw = String(data.winningMovie || data.selectedMovieTitle || "").trim();
       const winningMovieCandidate = selectedOverride || winningMovieRaw;
@@ -858,9 +942,25 @@ async function loadHistoricalVoteCampaigns(): Promise<CampaignSummary[]> {
           : topChoices.find((choice) => choice.licensing !== "unavailable")?.title || topChoices[0]?.title || null;
 
       const screeningLabel = buildReadableScreeningLabel(id, data);
-      const eventScreeningDateTime = String(data.screeningDateTime || "").trim();
+      const resolvedSortTime = toScreeningSortTime(id, data);
+      const eventScreeningDateTime = Number.isFinite(resolvedSortTime)
+        ? new Date(resolvedSortTime).toISOString()
+        : "";
+      const rewardsOutcome = String(data.rewardsScreeningOutcome || "").trim().toLowerCase();
+      const historicalStatus: CampaignStatus =
+        rewardsOutcome === "scheduled" || rewardsOutcome === "cancelled"
+          ? rewardsOutcome
+          : "completed";
       const theaterName = normalizeTheaterNameForDisplay(String(data.theaterName || "The New Parkway Theater").trim());
-      const baseLabel = String(data.campaignTitle || data.title || "Screening vote").trim() || "Screening vote";
+      const baseLabel = String(
+        data.campaignTitle ||
+          data.title ||
+          data.eventTitle ||
+          data.eventName ||
+          data.screeningName ||
+          data.screeningLabel ||
+          "Screening",
+      ).trim() || "Screening";
       const theaterCity = String(data.theaterCity || "Oakland, CA").trim();
       const totalVotes = Math.max(0, topChoices.reduce((sum, choice) => sum + choice.voteCount, 0));
       const reservationCount = Math.max(
@@ -896,7 +996,7 @@ async function loadHistoricalVoteCampaigns(): Promise<CampaignSummary[]> {
           screeningDateTime: eventScreeningDateTime || null,
           label: screeningLabel,
         },
-        status: "completed",
+        status: historicalStatus,
         selectedMovieTitle: winningMovie,
         choices: topChoices.map((choice, index) => ({
           campaignMovieId: `legacy_vote_${id}_${index + 1}`,
@@ -988,17 +1088,109 @@ export async function getCampaignSummaries(options?: {
   const historicalVotesOnly = Boolean(options?.historicalVotesOnly);
   const includeArchived = Boolean(options?.includeArchived);
 
+  function resolveExplicitScreeningDateMs(campaign: CampaignSummary): number {
+    const rawCandidates = [
+      campaign.deadTimeSlot?.screeningDateTime,
+      campaign.screeningDateTime,
+    ];
+
+    for (const rawValue of rawCandidates) {
+      const value = String(rawValue || "").trim();
+      if (!value) continue;
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+
+    return Number.NaN;
+  }
+
+  function resolveScreeningDateMs(campaign: CampaignSummary): number {
+    const rawCandidates = [
+      campaign.deadTimeSlot?.screeningDateTime,
+      campaign.screeningDateTime,
+      campaign.campaignWindow?.endDate,
+      campaign.campaignWindow?.startDate,
+    ];
+
+    for (const rawValue of rawCandidates) {
+      const value = String(rawValue || "").trim();
+      if (!value) continue;
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+
+    const label = String(campaign.dateWindowLabel || "").trim();
+    const monthDayMatch = label.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:,\s*(\d{4}))?/i);
+    if (!monthDayMatch) return Number.NaN;
+
+    const monthToken = String(monthDayMatch[1] || "").slice(0, 3).toLowerCase();
+    const day = Number(monthDayMatch[2] || 0);
+    const yearFromLabel = Number(monthDayMatch[3] || 0);
+    const monthMap: Record<string, number> = {
+      jan: 0,
+      feb: 1,
+      mar: 2,
+      apr: 3,
+      may: 4,
+      jun: 5,
+      jul: 6,
+      aug: 7,
+      sep: 8,
+      oct: 9,
+      nov: 10,
+      dec: 11,
+    };
+    const monthIndex = monthMap[monthToken];
+    if (!Number.isInteger(monthIndex) || !Number.isFinite(day) || day < 1 || day > 31) {
+      return Number.NaN;
+    }
+
+    const inferredYear = Number.isFinite(yearFromLabel) && yearFromLabel > 0 ? yearFromLabel : new Date().getFullYear();
+    return new Date(inferredYear, monthIndex, day).getTime();
+  }
+
+  function isPastScreeningCampaign(campaign: CampaignSummary): boolean {
+    const status = String(campaign.status || "").trim().toLowerCase();
+    if (status === "cancelled") return false;
+
+    const explicitScreeningMs = resolveExplicitScreeningDateMs(campaign);
+    const hasExplicitScreeningDate = Number.isFinite(explicitScreeningMs);
+    const resolvedMs = resolveScreeningDateMs(campaign);
+    const hasResolvedDate = Number.isFinite(resolvedMs);
+    const hasScreeningSignal =
+      hasExplicitScreeningDate || hasResolvedDate || Boolean(String(campaign.deadTimeSlot?.slotId || "").trim());
+
+    if (status === "completed") {
+      // Completed rows are retained only when they look like true screenings.
+      return hasScreeningSignal;
+    }
+
+    if (status === "scheduled" || status === "confirmed" || status === "screening") {
+      if (!hasResolvedDate) return false;
+      return resolvedMs <= Date.now();
+    }
+
+    // Non-terminal campaign statuses should appear in Previous only when they
+    // have an explicit screening datetime and that datetime is in the past.
+    if (!hasExplicitScreeningDate) return false;
+    return explicitScreeningMs <= Date.now();
+  }
+
   async function appendHistoricalVotes(baseCampaigns: CampaignSummary[]): Promise<CampaignSummary[]> {
     if (!includeHistoricalVotes) return baseCampaigns;
     try {
       const historical = await loadHistoricalVoteCampaigns();
       if (historicalVotesOnly) {
-        // Completed campaign-flow screenings belong with past screenings too.
-        const completedCampaigns = baseCampaigns.filter((campaign) => campaign.status === "completed");
-        const byId = new Map<string, CampaignSummary>();
-        [...completedCampaigns, ...historical].forEach((campaign) => {
-          byId.set(campaign.id, campaign);
+        // Each event document represents one screening; nested voter records
+        // are never emitted as separate screening rows.
+        const pastCampaignScreenings = baseCampaigns.filter((campaign) => isPastScreeningCampaign(campaign));
+        const pastEventScreenings = historical.filter((campaign) => {
+          if (campaign.status === "cancelled") return false;
+          const screeningMs = resolveScreeningDateMs(campaign);
+          return Number.isFinite(screeningMs) && screeningMs <= Date.now();
         });
+        const byId = new Map<string, CampaignSummary>();
+        [...pastCampaignScreenings, ...pastEventScreenings].forEach((campaign) => byId.set(campaign.id, campaign));
         return Array.from(byId.values());
       }
       const combined = [...baseCampaigns, ...historical];

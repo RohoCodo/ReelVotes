@@ -27,7 +27,7 @@ export const REELVOTES_EVENTS: ConfiguredEvent[] = [
     screeningDateTime: "2026-04-27T18:30:00",
     voteStatus: "ended",
     voteWindowLabel: "Voting ended",
-    allowedMovies: [],
+    allowedMovies: ["The Matrix", "Kids"],
   },
   {
     id: "2026-05-26",

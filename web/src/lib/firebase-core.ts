@@ -69,6 +69,14 @@ export const reelSuccessCreateGrossUploadSession = httpsCallable(functions, "ree
 export const reelSuccessFinalizeGrossUpload = httpsCallable(functions, "reelSuccessFinalizeGrossUpload");
 export const reelSuccessDeleteGrossUpload = httpsCallable(functions, "reelSuccessDeleteGrossUpload");
 
+// --- Rewards ----------------------------------------------------------------
+export const rewardsGetMySummary = httpsCallable(functions, "rewardsGetMySummary");
+export const rewardsUpsertHistoryLog = httpsCallable(functions, "rewardsUpsertHistoryLog");
+export const rewardsDeleteHistoryLog = httpsCallable(functions, "rewardsDeleteHistoryLog");
+export const rewardsRedeemVoucher = httpsCallable(functions, "rewardsRedeemVoucher");
+export const rewardsMarkVoucherRedeemed = httpsCallable(functions, "rewardsMarkVoucherRedeemed");
+export const rewardsAdminSetScreeningOutcome = httpsCallable(functions, "rewardsAdminSetScreeningOutcome");
+
 // --- Admin dashboard (internal operator tool, /admin) -----------------------
 export const getEventVoteStats = httpsCallable(functions, "getEventVoteStats");
 export const setEventVoteStatus = httpsCallable(functions, "setEventVoteStatus");
